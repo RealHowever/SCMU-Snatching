@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 选课平台抢课脚本（Playwright + Python）
 ================================================
@@ -51,7 +51,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ------------------------------------------------------------------ 常量
-版本 = "1.3"
+版本 = "1.4"
 入口 = "https://xk.scmu.edu.cn/xk/profile/xk/index.html"
 站点 = "https://xk.scmu.edu.cn"
 接口 = 站点 + "/xk/plugins/eaxsxk"

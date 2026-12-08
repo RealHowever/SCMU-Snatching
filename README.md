@@ -1,6 +1,6 @@
-# 选课平台抢课脚本
+﻿# 选课平台抢课脚本
 
-![version](https://img.shields.io/badge/version-1.3-018574)
+![version](https://img.shields.io/badge/version-1.4-018574)
 
 针对 `xk.scmu.edu.cn` 选课平台写的自动化脚本（**可能同样适用于同类 vxe-table / Element UI 的选课系统**）。
 
