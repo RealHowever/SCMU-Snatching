@@ -63,6 +63,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
 调试目录 = "调试截图"
 
 默认配置 = {#请先阅读config.example.json学习示例
+    "开始时间": "",
     "结束时间": "", 
     "模式": "列表循环",
     "轮询间隔秒": 0,
@@ -77,6 +78,7 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "每分钟提交次数": 10,
     "限速窗口秒": 60,
     "提交模式": 2,
+    "单课程查询间隔秒": 0.5,
     "课程": [
         {"课程号": "000000000001", "课序号": "01", "实验班课序号": "01"},
         {"课程号": "000000000002", "课序号": "01"},
@@ -495,6 +497,20 @@ JS_轮询状态 = r"""
 }
 """
 
+# 列表里是否已经有「教学班行」（分组 01-某某）渲染出来。
+# 查询刚筛完时卡片标题先到、表格行后到，不等这一下就会「找不到课序号」。
+JS_有教学班行 = r"""
+() => {
+  for (const tr of Array.from(document.querySelectorAll('tr'))) {
+    const tds = tr.querySelectorAll('td');
+    if (tds.length < 2) continue;
+    const t = ((tds[0].innerText || tds[0].textContent) || '').replace(/\s+/g, ' ').trim();
+    if (/^(?:分组\s*)?\d{1,3}\s*[-－]/.test(t)) return true;
+  }
+  return false;
+}
+"""
+
 # 列出当前筛选结果里所有教学班的课序号（用于「配置写错」时给出提示）
 JS_列出教学班 = r"""
 () => {
@@ -847,8 +863,8 @@ JS_点查询 = r"""
 
 
 # ------------------------------------------------------------------ 工具
-def 解析结束时间(文本):
-    """支持 '2026-12-08 22:00:00' 或 '22:00:00'（今天）。"""
+def 解析时间点(文本, 名称="时间"):
+    """支持 '2026-12-08 22:00:00' 或 '22:00:00'（今天）。空字符串返回 None。"""
     文本 = (文本 or "").strip()
     if not 文本:
         return None
@@ -864,7 +880,12 @@ def 解析结束时间(文本):
             return now.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0)
         except ValueError:
             pass
-    raise SystemExit(f"配置里的『结束时间』看不懂：{文本}（示例：2026-12-08 22:00:00）")
+    raise SystemExit(f"配置里的『{名称}』看不懂：{文本}（示例：2026-12-08 22:00:00）")
+
+
+# 兼容旧名字
+def 解析结束时间(文本):
+    return 解析时间点(文本, "结束时间")
 
 
 def 载入配置(路径):
@@ -898,8 +919,10 @@ def 载入配置(路径):
         raise SystemExit("配置里的『课程』是空的，至少填一门。")
     cfg["课程"] = 课程表
     cfg["结束时间"] = 解析结束时间(cfg.get("结束时间"))
+    cfg["开始时间"] = 解析时间点(cfg.get("开始时间"), "开始时间")
     cfg["模式"] = "单曲循环" if str(cfg.get("模式", "")).strip() == "单曲循环" else "列表循环"
     cfg["轮询间隔秒"] = max(0.0, float(cfg.get("轮询间隔秒") or 0))
+    cfg["单课程查询间隔秒"] = max(0.0, float(cfg.get("单课程查询间隔秒") or 0.5))
     cfg["每分钟提交次数"] = max(0, int(cfg.get("每分钟提交次数") or 0))
     cfg["限速窗口秒"] = max(1.0, float(cfg.get("限速窗口秒") or 60))
     cfg["提交模式"] = 2 if str(cfg.get("提交模式") or "1").strip() == "2" else 1
@@ -1327,6 +1350,9 @@ class 抢课:
         标签 = (self.cfg.get("标签") or "").strip()
         if not 标签:
             return
+        # 登录后默认就停在「推荐课程」，再点一次纯属浪费 0.6 秒（还会多一次点击事件）
+        if 标签 == "推荐课程":
+            return
         try:
             r = self.page.evaluate(JS_切标签, {"name": 标签})
             if r.get("state") == "clicked":
@@ -1441,7 +1467,17 @@ class 抢课:
                 if 条 is not None and 条 <= 5:
                     try:
                         if self.page.evaluate(JS_有课程文本, {"courseNo": 课程号}):
-                            self.page.wait_for_timeout(40)
+                            # 卡片标题先到、表格行后到：等行渲染出来再返回，
+                            # 否则紧接着的「找教学班」会误判成找不到
+                            等行 = time.time() + 1.0
+                            while time.time() < 等行:
+                                try:
+                                    if self.page.evaluate(JS_有教学班行):
+                                        self.page.wait_for_timeout(30)
+                                        return True, ""
+                                except Exception:
+                                    pass
+                                self.page.wait_for_timeout(50)
                             return True, ""
                     except Exception:
                         pass
@@ -1574,15 +1610,24 @@ class 抢课:
         return 点确定()
 
     def 定位教学班(self, 课序号, 最多滚动=8):
-        """在主列表里找课序号对应的行；vxe 虚拟滚动只渲染可视区，找不到就往下滚再找。"""
+        """在主列表里找课序号对应的行。
+
+        两个坑：vxe 虚拟滚动只渲染可视区（找不到要滚屏），
+        以及查询刚结束时表格会重渲染、行短暂消失（找不到要等一会儿再找）。
+        """
         probe = self.page.evaluate(JS_探测行, {"seq": 课序号})
-        for _ in range(最多滚动):
+        for 次 in range(max(最多滚动, 6)):
             if probe.get("state") in ("found", "already"):
                 return probe
-            滚 = self.page.evaluate(JS_滚动主列表)
-            if not 滚.get("scrolled"):
-                break
-            self.page.wait_for_timeout(120)
+            if probe.get("state") == "notfound":
+                # 行可能还没渲染 / 正在重渲染，先原地等
+                self.page.wait_for_timeout(150)
+            else:
+                滚 = self.page.evaluate(JS_滚动主列表)
+                if not 滚.get("scrolled"):
+                    self.page.wait_for_timeout(150)
+                else:
+                    self.page.wait_for_timeout(120)
             probe = self.page.evaluate(JS_探测行, {"seq": 课序号})
         return probe
 
@@ -1779,6 +1824,9 @@ class 抢课:
             "1（无论满不满都提交）" if 提交模式 == 1
             else "2（教学班或实验班满了就不提交，省请求避风控）"))
         日志(f"结束时间：{结束 or '不限制'}")
+        日志(f"开始时间：{cfg.get('开始时间') or '立即开始'}")
+        if len(课程表) == 1:
+            日志(f"单课程模式：每轮之间额外等 {cfg.get('单课程查询间隔秒')} 秒，让页面稳定")
         for c in 课程表:
             日志(f"  目标：课程号 {c['课程号']}  课序号 {c['课序号']}"
                  f"  实验班 {c['实验班课序号'] or '无'}")
@@ -1825,6 +1873,9 @@ class 抢课:
                 self.收尾(ctx, page, 检查=True)
                 return
 
+            # 未到选课开放时间：只挂着等，不发任何选课请求
+            self.等开始时间(cfg.get("开始时间"))
+
             self.跑轮询(课程表, 模式, 间隔, 结束)
             self.收尾(ctx, page)
 
@@ -1841,8 +1892,30 @@ class 抢课:
             self.统计[c["课程号"]]["状态"] = 结论
         self.关公告()
 
+    def 等开始时间(self, 开始):
+        """没到选课开放时间就先挂机，避免提前发一堆选课请求触发风控。"""
+        if not 开始:
+            return
+        剩余 = (开始 - datetime.now()).total_seconds()
+        if 剩余 <= 0:
+            return
+        日志(f"选课还没开始（{开始}），先挂机等待，期间不发任何选课请求。", "⏳ ")
+        上次报 = -1
+        while True:
+            剩余 = (开始 - datetime.now()).total_seconds()
+            if 剩余 <= 0:
+                break
+            整分 = int(剩余 // 60)
+            if 整分 != 上次报 and (剩余 % 60 < 1 or 上次报 < 0):
+                日志(f"  距开始还有 {int(剩余 // 60)} 分 {int(剩余 % 60)} 秒…")
+                上次报 = 整分
+            time.sleep(max(0.2, min(30.0, 剩余)))
+        日志("到点了，开始抢。", "★ ")
+
     def 跑轮询(self, 课程表, 模式, 间隔, 结束):
         轮次 = 0
+        单课程间隔 = float(self.cfg.get("单课程查询间隔秒") or 0.5)
+        单课程 = len(课程表) == 1
         while True:
             if 结束 and datetime.now() >= 结束:
                 日志(f"到达结束时间 {结束}，停止轮询。", "■ ")
@@ -1905,6 +1978,9 @@ class 抢课:
                 self.page.wait_for_timeout(int(间隔 * 1000) if 间隔 > 0 else 0)
 
             self.page.wait_for_timeout(int(间隔 * 1000) if 间隔 > 0 else 0)
+            # 只有一门课时放慢节奏：页面有 0.5 秒稳定时间，查询结果更可靠
+            if 单课程 and 单课程间隔 > 0:
+                self.page.wait_for_timeout(int(单课程间隔 * 1000))
 
     def 导出弹窗(self, 标记):
         """弹窗结构没解析出来时，把真实 DOM 存下来，便于精确修选择器。"""
