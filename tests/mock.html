@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>选课平台 MOCK</title>
+<style>
+  body { font-family: "Microsoft YaHei", sans-serif; margin: 16px; color:#303133; }
+  h2 { margin: 0 0 12px; font-size: 18px; }
+  .bar { display:flex; gap:8px; align-items:center; margin-bottom:12px; }
+  #kw { width: 280px; padding: 6px 8px; border:1px solid #dcdfe6; border-radius:4px; }
+  .btn { background:#2e9e6b; color:#fff; border:0; padding:5px 14px; border-radius:4px; cursor:pointer; }
+  .btn.gray { background:#fff; color:#606266; border:1px solid #dcdfe6; }
+  .card { border:1px solid #ebeef5; border-radius:6px; margin:10px 0; }
+  .card-hd { background:#f5f7fa; padding:8px 10px; font-weight:600; }
+  .tag { background:#67c23a; color:#fff; font-size:12px; padding:1px 5px; border-radius:3px; margin-right:6px; }
+  table { border-collapse:collapse; width:100%; }
+  td, th { border:1px solid #ebeef5; padding:6px 8px; font-size:13px; text-align:left; }
+  th { background:#fafafa; color:#909399; font-weight:500; }
+  .full { color:#f56c6c; }
+  .room { color:#409eff; }
+  .mask { position:fixed; inset:0; background:rgba(0,0,0,.35); display:none; }
+  .el-dialog { position:fixed; top:8%; left:18%; width:64%; max-height:78%; overflow:auto;
+               background:#fff; border-radius:8px; padding:16px; box-shadow:0 8px 30px rgba(0,0,0,.2);
+               display:none; }
+  .el-dialog__title { font-weight:600; font-size:16px; }
+  .el-dialog__body { margin-top:10px; }
+  .el-dialog__footer { text-align:right; margin-top:12px; }
+  .el-message { position:fixed; top:14px; left:50%; transform:translateX(-50%);
+                 padding:9px 18px; border-radius:5px; font-size:13px; z-index:99; }
+  .el-message--success { background:#e1f3d8; color:#529b2e; border:1px solid #c2e7b0; }
+  .el-message--error { background:#fde2e2; color:#c45656; border:1px solid #fbc4c4; }
+  .hint { background:#f4f4f5; padding:8px 10px; border-radius:4px; margin:8px 0; font-size:13px; }
+  .rdo { margin-right:10px; }
+</style>
+</head>
+<body>
+<h2>本（预）科生选课平台 <span style="font-size:12px;color:#c0c4cc">MOCK</span></h2>
+
+<div class="bar">
+  <input id="kw" placeholder="课程号/课程名/上课教师">
+  <button class="btn" id="q">查询</button>
+  <button class="btn gray" id="reset">重置</button>
+</div>
+
+<div id="list"></div>
+
+<!-- 站点新手引导（?guide=1 显示）：1/3 跳过 下一个 -->
+<div id="guideMask" class="mask" style="display:none"></div>
+<div id="guideBox" class="el-dialog" style="display:none; left:6%; top:20%; width:22%">
+  <div class="el-dialog__title">如何切换轮次</div>
+  <div class="el-dialog__body" style="font-size:13px;color:#606266">
+    当多个轮次开放时，您可在此自由切换
+  </div>
+  <div class="el-dialog__footer">
+    <span style="float:left;color:#909399;font-size:12px;line-height:28px">1/3</span>
+    <button class="btn gray" id="skipGuide">跳过</button>
+    <button class="btn" id="nextGuide">下一个</button>
+  </div>
+</div>
+
+<div class="mask" id="mask"></div>
+<div class="el-dialog" id="dlg">
+  <div class="el-dialog__title" id="dlgTitle"></div>
+  <div class="el-dialog__body" id="dlgBody"></div>
+  <div class="el-dialog__footer">
+    <button class="btn gray" id="cancel">取消</button>
+    <button class="btn" id="ok">确定</button>
+  </div>
+</div>
+
+<script>
+const DB = {
+  "000000000001": {
+    name: "示例课程A", credit: "3", dept: "示例学院·必修课·专业必修课",
+    rows: [{ seq: "03", teacher: "教师甲", time: "教师甲/1-10周/星期一/第5-6节:10001,教师甲/1-10周/星期四/第1-2节:10001",
+             cap: "满员/60", lab: true, selected: false }]
+  },
+  "000000000002": {
+    name: "示例课程B", credit: "3", dept: "示例学院·实践环节·教学实践",
+    rows: [{ seq: "01", teacher: "教师戊", time: "未安排", cap: "162/196", lab: false, selected: false }]
+  },
+  "000000000003": {
+    name: "示例课程C", credit: "2", dept: "示例学院·实践环节·实习",
+    rows: [{ seq: "04", teacher: "教师己", time: "未安排", cap: "181/196", lab: false, selected: true }]
+  },
+  "000000000004": {
+    name: "示例课程D", credit: "1.5", dept: "示例学院·选修课",
+    rows: [{ seq: "01", teacher: "教师丁", time: "教师丁/1-8周/星期二/第3-4节:10002", cap: "满员/45", lab: false, selected: false }]
+  },
+  "000000000005": {
+    name: "示例课程E", credit: "3", dept: "计算机学院·必修课·专业必修课",
+    rows: [{ seq: "01", teacher: "教师庚", time: "教师庚/1-16周/星期三/第3-4节:10003", cap: "30/60", lab: true, selected: false }]
+  },
+  "000000000006": {
+    name: "示例课程F", credit: "3", dept: "计算机学院·必修课",
+    rows: [{ seq: "02", teacher: "教师辛", time: "教师辛/1-16周/星期四/第1-2节:10004", cap: "满员/50", lab: false, selected: false }]
+  },
+  "000000000007": {
+    name: "示例课程G", credit: "2", dept: "计算机学院·必修课",
+    rows: [{ seq: "03", teacher: "教师壬", time: "教师壬/1-16周/星期五/第3-4节:10005", cap: "满员/40", lab: false, selected: false }]
+  }
+};
+const FAILS = { "000000000001": 2, "000000000004": 2, "000000000005": 0 };
+const LAB_SEQS = ["01", "02", "03", "04", "05", "06", "07", "08", "09"];
+function labCap(seq) {
+  if (ALL_FULL) return "满员/25";     // ?allfull=1：所有实验班都满
+  return seq === "05" ? "满员/25" : (seq === "01" ? "24/25" : "满员/25");
+}
+
+let submitCount = 0;
+let perCourse = {};
+let keyword = "";
+const SPACED = location.search.includes("spaced");
+const SLOW_LAB = location.search.includes("slowlab");
+const ALL_FULL = location.search.includes("allfull");
+const GUIDE = location.search.includes("guide");
+const SLOW_QUERY = location.search.includes("slowquery");
+const sp = (t) => (SPACED ? t.split("").join(" ") : t);
+let dlgCourse = null, dlgRow = null, dlgKind = null;
+
+const $ = (id) => document.getElementById(id);
+
+function render() {
+  const kw = keyword.trim();
+  const codes = Object.keys(DB).filter(c => !kw || c.includes(kw) || DB[c].name.includes(kw));
+  let html = "";
+  for (const c of codes) {
+    const d = DB[c];
+    html += `<div class="card"><div class="card-hd">`
+         + `${d.rows.some(r => r.selected) ? '<span class="tag">已选中</span>' : ''}`
+         + `${d.name}[${c}]-${d.credit}学分 · ${d.dept}`
+         + `<span style="float:right;font-weight:400;color:#909399">${d.rows.length} 个教学班</span>`
+         + `</div><table><tr><th>教师</th><th>时间地点</th><th>已选中/课容量</th><th>教材</th><th>操作</th></tr>`;
+    for (const r of d.rows) {
+      const capCls = r.cap.includes("满员") ? "full" : "room";
+      html += `<tr>`
+           + `<td>分组 ${r.seq}-${r.teacher}</td>`
+           + `<td>${r.time}</td>`
+           + `<td class="${capCls}">${r.cap}</td>`
+           + `<td>未订购</td>`
+           + `<td><button class="btn gray">详情</button> `
+           + (r.selected
+                ? `<button class="btn gray act" data-c="${c}" data-s="${r.seq}">${sp("退选")}</button>`
+                : `<button class="btn act" data-c="${c}" data-s="${r.seq}">${sp("选择")}</button>`)
+           + `</td></tr>`;
+    }
+    html += `</table></div>`;
+  }
+  $("list").innerHTML = (html || "")
+    + `<div class="hint" id="total">共 ${codes.length} 条</div>`;
+  $("list").querySelectorAll("button.act").forEach(b => {
+    b.onclick = () => onAct(b.dataset.c, b.dataset.s, b.innerText.trim());
+  });
+}
+
+function toast(msg, ok) {
+  const el = document.createElement("div");
+  el.className = "el-message " + (ok ? "el-message--success" : "el-message--error");
+  el.textContent = msg;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 1200);
+}
+
+function onAct(cno, seq, action) {
+  if (action === "退选") { toast("已退选", true); return; }
+  const row = DB[cno].rows.find(r => r.seq === seq);
+  // 真实页面：有没有实验班都会弹窗，区别只在弹窗里有没有「课序号」表
+  if (row.lab) { openDialog(cno, row); return; }
+  openConfirm(cno, row);
+}
+
+// 无实验班的课：弹窗只是一个确认框（教材选择 + 确定），没有实验班表
+function openConfirm(cno, row) {
+  dlgCourse = cno; dlgRow = row; dlgKind = "confirm";
+  const d = DB[cno];
+  $("dlgTitle").textContent = `${d.name}[${cno}]-${row.seq}`;
+  $("dlgBody").innerHTML =
+      `<div class="hint">上课时间：${row.time}</div>`
+    + `<div style="margin:8px 0">是否订购教材　`
+    + `<label class="rdo"><input type="radio" name="book" checked> 是</label>`
+    + `<label class="rdo"><input type="radio" name="book"> 否</label></div>`
+    + `<div class="hint">本课程无实验班</div>`;
+  $("dlg").style.display = "block";
+  $("mask").style.display = "block";
+}
+
+function labRowsHtml() {
+  let s = "";
+  for (const q of LAB_SEQS) {
+    const cap = labCap(q);
+    s += `<tr><td><input type="radio" name="lab" value="${q}"></td><td>${q}</td>`
+       + `<td>教师乙,教师丙</td><td>教师乙/7-10周/星期一/第9-10节:R2001</td><td></td>`
+       + `<td class="${cap.includes('满员') ? 'full' : 'room'}">${cap}</td></tr>`;
+  }
+  return s;
+}
+
+function openDialog(cno, row) {
+  dlgCourse = cno; dlgRow = row; dlgKind = "lab";
+  const d = DB[cno];
+  $("dlgTitle").textContent = `${d.name}[${cno}]-${row.seq}`;
+  let html = `<div class="hint">上课时间：${row.time}</div>`
+           + `<div style="margin:8px 0">是否订购教材　`
+           + `<label class="rdo"><input type="radio" name="book" checked> 是</label>`
+           + `<label class="rdo"><input type="radio" name="book"> 否</label></div>`
+           + `<table id="labTable"><thead><tr><th></th><th>课序号</th><th>教师</th>`
+           + `<th>时间地点</th><th>选课说明</th><th>已选中/课容量</th></tr></thead>`
+           + `<tbody id="labBody"></tbody></table>`;
+  $("dlgBody").innerHTML = html;
+  $("dlg").style.display = "block";
+  $("mask").style.display = "block";
+  // ?slowlab=1：表头先出来，数据行延迟 1.2 秒才渲染（复刻 vxe 异步加载）
+  const fill = () => { const tb = $("labBody"); if (tb) tb.innerHTML = labRowsHtml(); };
+  if (SLOW_LAB) setTimeout(fill, 1200); else fill();
+}
+
+function closeDialog() {
+  $("dlg").style.display = "none";
+  $("mask").style.display = "none";
+  dlgCourse = null; dlgRow = null; dlgKind = null;
+}
+
+function submit(cno, seq, labSeq) {
+  submitCount++;
+  perCourse[cno] = (perCourse[cno] || 0) + 1;
+  const d = DB[cno];
+  const row = d.rows.find(r => r.seq === seq);
+  // 实验班满员 -> 服务端直接拒（复刻真实的「教学班课容量已满」）
+  const labFull = !!labSeq && labCap(labSeq).includes("满员");
+  const ok = !labFull && perCourse[cno] > (FAILS[cno] || 0);
+  window.__submits = window.__submits || [];
+  window.__submits.push({cno: cno, seq: seq, lab: labSeq, ok: ok});
+
+  if (ok) {
+    row.selected = true;
+    row.cap = "61/60";
+    toast("选择成功 " + d.name, true);
+    render();
+  } else {
+    toast("选课异常:教学班课容量已满", false);
+  }
+  return ok;
+}
+
+let queryBusy = false;
+
+function doQuery() {
+  // ?slowquery=1：模拟真实站点——查询要 900ms 才回来，期间再点「查询」会被吞掉
+  if (SLOW_QUERY && queryBusy) return;
+  keyword = $("kw").value;
+  if (SLOW_QUERY) {
+    queryBusy = true;
+    $("list").innerHTML = '<div class="vxe-loading" style="height:40px">加载中…</div>';
+    setTimeout(() => { queryBusy = false; render(); }, 900);
+  } else {
+    render();
+  }
+}
+function doReset() { $("kw").value = ""; keyword = ""; render(); }
+function doCancel() { closeDialog(); }
+function doOk() {
+  const cno = dlgCourse, seq = dlgRow ? dlgRow.seq : null;
+  const kind = dlgKind;
+  if (kind === "confirm") {          // 无实验班：确认框直接提交
+    closeDialog();
+    submit(cno, seq, null);
+    return;
+  }
+  const picked = document.querySelector('input[name="lab"]:checked');
+  closeDialog();
+  if (!picked) { toast("请选择实验班", false); return; }
+  submit(cno, seq, picked.value);
+}
+
+for (const [id, fn] of [["q", doQuery], ["reset", doReset], ["ok", doOk], ["cancel", doCancel]]) {
+  $(id).addEventListener("click", fn);
+}
+
+// 模拟 Element UI 的「两字按钮插空格」且元素不是 <button>：加 ?spaced=1 触发
+if (SPACED) {
+  for (const [id, fn] of [["q", doQuery], ["ok", doOk], ["cancel", doCancel]]) {
+    const old = $(id);
+    const d = document.createElement("div");
+    d.id = id;
+    d.className = old.className;
+    d.textContent = sp(old.textContent.trim());
+    old.replaceWith(d);
+    d.addEventListener("click", fn);
+  }
+}
+
+render();
+
+// ?guide=1：模拟站点的「如何切换轮次」新手引导层
+if (GUIDE) {
+  $("guideMask").style.display = "block";
+  $("guideBox").style.display = "block";
+  const hideGuide = () => {
+    $("guideMask").style.display = "none";
+    $("guideBox").style.display = "none";
+  };
+  $("skipGuide").addEventListener("click", hideGuide);
+  $("nextGuide").addEventListener("click", () => { /* 假装翻页 */ });
+}
+</script>
+</body>
+</html>

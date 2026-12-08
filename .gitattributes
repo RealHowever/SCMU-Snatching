@@ -1,0 +1,4 @@
+# 统一换行符，避免 Windows/Linux 来回改
+* text=auto eol=lf
+*.bat text eol=crlf
+*.png binary

@@ -1,0 +1,1892 @@
+# -*- coding: utf-8 -*-
+"""
+选课平台抢课脚本（Playwright + Python）
+================================================
+
+用法：
+
+    python xk.py
+
+启动后自动打开选课平台，config.json 里填了账号密码就自动登录
+（验证码用 ddddocr 识别），没填就等你手工登录。
+进入选课页后，按 config.json 的课程清单反复执行
+「查询 -> 选教学班 -> 选实验班 -> 确定」，直到全部选上或到达结束时间。
+
+常用命令：
+    python xk.py              正式抢课
+    python xk.py --检查        只校验课程号/课序号/实验班，不提交
+    python xk.py --探活        只探测站点/账号是否可用，不提交
+    python xk.py --间隔 1      临时覆盖轮询间隔
+
+依赖：pip install -r requirements.txt
+"""
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import time
+import traceback
+from datetime import datetime
+
+try:
+    from playwright.sync_api import sync_playwright
+except ModuleNotFoundError:
+    print("=" * 72)
+    print(" 缺少依赖 playwright")
+    print(f" 当前解释器：{sys.executable}")
+    print()
+    print(" 安装依赖：")
+    print(f'   "{sys.executable}" -m pip install -r requirements.txt')
+    print()
+    print(" 如果你机器上有多个 Python，注意用「装了依赖的那个」来运行，")
+    print(" 例如 Windows 上直接敲 python xk.py 即可。")
+    print("=" * 72)
+    sys.exit(1)
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+# ------------------------------------------------------------------ 常量
+入口 = "https://xk.scmu.edu.cn/xk/profile/xk/index.html"
+站点 = "https://xk.scmu.edu.cn"
+接口 = 站点 + "/xk/plugins/eaxsxk"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
+配置文件名 = "config.json"
+配置目录 = "browser-profile"
+日志文件 = "抢课日志.txt"
+调试目录 = "调试截图"
+
+默认配置 = {#请先阅读config.example.json学习示例
+    "结束时间": "", 
+    "模式": "列表循环",
+    "轮询间隔秒": 0,
+    "实验班可替换": True,
+    "标签": "推荐课程",
+    "入口": 入口,
+    "重新登录等待秒": 1800,
+    "自动登录": True,
+    "账号": "",
+    "密码": "",
+    "验证码重试次数": 5,
+    "每分钟提交次数": 10,
+    "限速窗口秒": 60,
+    "提交模式": 2,
+    "课程": [
+        {"课程号": "000000000001", "课序号": "01", "实验班课序号": "01"},
+        {"课程号": "000000000002", "课序号": "01"},
+    ],
+}
+
+
+# ------------------------------------------------------------------ 输出
+声明 = "Designed By RealHowever(blog.renur.icu)"
+声明颜色 = "\033[38;2;1;133;116m"      # #018574
+颜色重置 = "\033[0m"
+_收尾已打 = False
+
+
+def 启用终端颜色():
+    """Windows 老控制台默认不解析 ANSI，手动打开 VT 处理（不引入额外依赖）。"""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        k = ctypes.windll.kernel32
+        h = k.GetStdHandle(-11)
+        mode = ctypes.c_uint32()
+        if k.GetConsoleMode(h, ctypes.byref(mode)):
+            k.SetConsoleMode(h, mode.value | 0x0004)
+    except Exception:
+        pass
+
+
+def 打印声明(收尾=False):
+    """在控制台（带 #018574 颜色）和日志文件（纯文本）各输一行制作者声明。"""
+    global _收尾已打
+    if 收尾 and _收尾已打:
+        return
+    if 收尾:
+        _收尾已打 = True
+    用颜色 = not os.environ.get("NO_COLOR")
+    try:
+        print((f"{声明颜色}{声明}{颜色重置}" if 用颜色 else 声明), flush=True)
+    except Exception:
+        pass
+    try:
+        with open(日志文件, "a", encoding="utf-8-sig") as f:
+            f.write(声明 + "\n")
+    except Exception:
+        pass
+
+
+def 日志(msg, 级别=""):
+    t = datetime.now().strftime("%H:%M:%S")
+    line = f"[{t}] {级别}{msg}"
+    print(line, flush=True)
+    try:
+        with open(日志文件, "a", encoding="utf-8-sig") as f:
+            f.write(line + "\n")
+    except Exception:
+        pass
+
+
+def 等待(秒):
+    time.sleep(秒)
+
+
+# ------------------------------------------------------------------ 页面探针 JS
+# 全部用「文本 + 表格行」定位，不依赖具体组件类名，页面改版时更耐受。
+JS_状态 = r"""
+() => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const inputs = Array.from(document.querySelectorAll('input'));
+  const hasLoginForm = inputs.some(i => /验证码/.test(i.placeholder || ''))
+                       || !!document.querySelector('#vcodeImg');
+  const hasSearch = inputs.some(i => /课程号|课程名|上课教师|关键词/.test(i.placeholder || ''));
+  const bodyText = norm(document.body).slice(0, 6000);
+  return {
+    url: location.href,
+    hasLoginForm: hasLoginForm,
+    hasSearch: hasSearch,
+    hasTabs: /推荐课程|方案内课程|已选课程/.test(bodyText),
+    loggedIn: !hasLoginForm && (hasSearch || /推荐课程|已选课程|我的课表/.test(bodyText)),
+    bodyText: bodyText.slice(0, 1500),
+  };
+}
+"""
+
+# 在结果列表里找「课序号」对应的教学班行；只探测，不点击
+# 同时读出「已选中/课容量」，供「提交模式2」判断教学班是否已满
+JS_探测行 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const want = parseInt(String(a.seq).replace(/^0+(?=\d)/, ''), 10);
+  const rows = Array.from(document.querySelectorAll('tr'));
+  for (const tr of rows) {
+    const cells = Array.from(tr.querySelectorAll('td'));
+    if (cells.length < 2) continue;
+    const m = norm(cells[0]).match(/^(?:分组\s*)?(\d{1,3})\s*[-－]/);
+    if (!m || parseInt(m[1], 10) !== want) continue;
+
+    // 容量列：形如「满员/60」「24/25」
+    let capTxt = '';
+    for (const c of cells) {
+      const t = norm(c);
+      if (/^(满员|\d+)\s*\/\s*\d+$/.test(t)) { capTxt = t; break; }
+    }
+    const cm = capTxt.match(/(\d+)\s*\/\s*(\d+)/);
+    const hasRoom = capTxt ? (/满员/.test(capTxt) ? false
+                            : (cm ? parseInt(cm[1], 10) < parseInt(cm[2], 10) : true))
+                           : true;
+
+    const btns = Array.from(tr.querySelectorAll('button, a, span, div'));
+    const info = {cap: capTxt || '未知', hasRoom: hasRoom, row: norm(tr).slice(0, 200)};
+    if (btns.some(e => tight(e) === '退选')) return Object.assign({state: 'already'}, info);
+    if (btns.some(e => tight(e) === '选择')) return Object.assign({state: 'found'}, info);
+    return Object.assign({state: 'nobtn'}, info);
+  }
+  return {state: 'notfound'};
+}
+"""
+
+# 点该教学班的「选择」（取面积最小的命中元素，避免点到外层容器）
+JS_点选择 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const want = parseInt(String(a.seq).replace(/^0+(?=\d)/, ''), 10);
+  const rows = Array.from(document.querySelectorAll('tr'));
+  for (const tr of rows) {
+    const cells = Array.from(tr.querySelectorAll('td'));
+    if (cells.length < 2) continue;
+    const m = norm(cells[0]).match(/^(?:分组\s*)?(\d{1,3})\s*[-－]/);
+    if (!m || parseInt(m[1], 10) !== want) continue;
+    const btns = Array.from(tr.querySelectorAll('button, a, span, div'));
+    if (btns.some(e => tight(e) === '退选')) return {state: 'already'};
+    const hits = btns.filter(e => tight(e) === '选择');
+    if (!hits.length) return {state: 'nobtn'};
+    hits.sort((x, y) => {
+      const rx = x.getBoundingClientRect(), ry = y.getBoundingClientRect();
+      return rx.width * rx.height - ry.width * ry.height;
+    });
+    hits[0].scrollIntoView({block: 'center'});
+    hits[0].click();
+    return {state: 'clicked', tag: hits[0].tagName};
+  }
+  return {state: 'notfound'};
+}
+"""
+
+# 是否弹出了「选实验班 / 选课确认」弹窗
+JS_弹窗 = r"""
+() => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const dlgs = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis)
+    .filter(d => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(d)));
+  if (!dlgs.length) return {state: 'none'};
+  const d = dlgs[0];
+  const title = norm(d.querySelector('.el-dialog__title') || d).slice(0, 80);
+  return {state: 'open', title: title};
+}
+"""
+
+# 列出弹窗里的教学班（实验班）行，不点击
+JS_实验班列表 = r"""
+() => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const dlgs = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis)
+    .filter(d => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(d)));
+  if (!dlgs.length) return {state: 'none', rows: []};
+  const rows = Array.from(dlgs[0].querySelectorAll('tr'))
+    .filter(tr => tr.querySelectorAll('td').length >= 3)
+    .map(tr => {
+      const cells = Array.from(tr.querySelectorAll('td'));
+      const seq = norm(cells[1]);
+      if (!/^\d{1,3}$/.test(seq)) return null;
+      let capTxt = '';
+      for (const c of cells) {
+        const t = norm(c);
+        if (/^(满员|\d+)\s*\/\s*\d+$/.test(t)) { capTxt = t; break; }
+      }
+      const m = capTxt.match(/(\d+)\s*\/\s*(\d+)/);
+      const full = /满员/.test(capTxt);
+      const hasRoom = capTxt ? (m ? parseInt(m[1], 10) < parseInt(m[2], 10) : !full) : true;
+      return {seq: seq, cap: capTxt || '未知', hasRoom: hasRoom};
+    })
+    .filter(Boolean);
+  return {state: 'open', rows: rows};
+}
+"""
+
+# 勾选某个实验班行并点确定
+JS_勾选实验班 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const dlgs = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis)
+    .filter(d => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(d)));
+  if (!dlgs.length) return {state: 'none'};
+  const d = dlgs[0];
+
+  const rows = Array.from(d.querySelectorAll('tr'))
+    .filter(tr => tr.querySelectorAll('td').length >= 3)
+    .map(tr => {
+      const cells = Array.from(tr.querySelectorAll('td'));
+      const seq = norm(cells[1]);
+      if (!/^\d{1,3}$/.test(seq)) return null;
+      let capTxt = '';
+      for (const c of cells) {
+        const t = norm(c);
+        if (/^(满员|\d+)\s*\/\s*\d+$/.test(t)) { capTxt = t; break; }
+      }
+      const m = capTxt.match(/(\d+)\s*\/\s*(\d+)/);
+      const full = /满员/.test(capTxt);
+      const hasRoom = capTxt ? (m ? parseInt(m[1], 10) < parseInt(m[2], 10) : !full) : true;
+      return {tr: tr, seq: seq, hasRoom: hasRoom};
+    })
+    .filter(Boolean);
+
+  if (!rows.length) return {state: 'norows'};
+
+  // 选题规则（无论满不满都要选一个，绝不空着走）：
+  //   1) 预设实验班有空位 -> 选预设
+  //   2) 预设满了、别的班有空位 -> 改选那个（allowReplace 控制）
+  //   3) 全满了 -> 仍选预设（照常提交，碰运气+守位）
+  const want = a.labSeq ? parseInt(String(a.labSeq).replace(/^0+(?=\d)/, ''), 10) : null;
+  const withRoom = rows.filter(r => r.hasRoom);
+  const preset = want !== null ? (rows.find(r => parseInt(r.seq, 10) === want) || null) : null;
+  let pick = null, replaced = false;
+  if (preset) {
+    if (preset.hasRoom || !a.allowReplace || !withRoom.length) {
+      pick = preset;
+    } else {
+      pick = withRoom[0];
+      replaced = true;
+    }
+  } else {
+    // 预设号在弹窗里不存在（或没配）：优先有空位的，否则第一行
+    pick = withRoom[0] || rows[0];
+    replaced = true;
+  }
+  if (!pick) return {state: 'norows'};
+
+  // 单选控件：vxe-table 用的是 span 图标（根本没有 input[type=radio]），
+  // Element 才是 label/input —— 两种都覆盖。
+  const pickRadio = (tr) => {
+    // 注意：不能用 /checked/ 判断，"vxe-table-icon-radio-unchecked" 里也含 checked
+    const isChecked = (cls) => /checked/.test(cls || '') && !/unchecked/.test(cls || '');
+    const cands = [
+      tr.querySelector('.vxe-cell--radio'),
+      tr.querySelector('.vxe-radio--icon'),
+      tr.querySelector('td.col--radio'),
+      tr.querySelector('.vxe-cell--checkbox'),
+      tr.querySelector('.el-radio'),
+      tr.querySelector('.el-radio__original'),
+      tr.querySelector('input[type=radio]'),
+      tr.querySelector('.el-radio__input'),
+      tr.querySelector('td'),
+    ].filter(Boolean);
+    if (!cands.length) return {ok: false};
+    const el = cands[0];
+    el.click();
+    let icon = tr.querySelector('.vxe-radio--icon');
+    let checked = icon ? isChecked(icon.className) : null;
+    if (checked === false) {
+      const td = tr.querySelector('td');
+      if (td) td.click();
+      icon = tr.querySelector('.vxe-radio--icon');
+      checked = icon ? isChecked(icon.className) : null;
+    }
+    return {ok: true, checked: checked, clicked: String(el.className).slice(0, 50)};
+  };
+
+  const r = pickRadio(pick.tr);
+  if (!r.ok) return {state: 'noradio', seq: pick.seq};
+  return {state: 'picked', seq: pick.seq, replaced: replaced,
+          full: !pick.hasRoom, checked: r.checked, clicked: r.clicked};
+}
+"""
+
+# 一次拿到：弹窗里的实验班行 + 有没有「课序号」表头。
+# 有表头但还没行 = 数据还在路上（vxe 异步渲染），不能当成「没有实验班」。
+JS_弹窗实验班 = r"""
+() => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const d = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis)
+    .find(x => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(x)));
+  if (!d) return {dialog: false, hasHeader: false, rows: []};
+  const txt = norm(d);
+  const hasHeader = /课序号/.test(txt);
+  const rows = Array.from(d.querySelectorAll('tr'))
+    .filter(tr => tr.querySelectorAll('td').length >= 3)
+    .map(tr => {
+      const cells = Array.from(tr.querySelectorAll('td'));
+      const seq = norm(cells[1]);
+      if (!/^\d{1,3}$/.test(seq)) return null;
+      let capTxt = '';
+      for (const c of cells) {
+        const t = norm(c);
+        if (/^(满员|\d+)\s*\/\s*\d+$/.test(t)) { capTxt = t; break; }
+      }
+      const m = capTxt.match(/(\d+)\s*\/\s*(\d+)/);
+      const full = /满员/.test(capTxt);
+      const hasRoom = capTxt ? (m ? parseInt(m[1], 10) < parseInt(m[2], 10) : !full) : true;
+      return {seq: seq, cap: capTxt || '未知', hasRoom: hasRoom};
+    })
+    .filter(Boolean);
+  return {dialog: true, hasHeader: hasHeader, rows: rows};
+}
+"""
+
+# 把弹窗里的表格（vxe-table 虚拟滚动）往下滚一屏，用来找还没渲染出来的实验班行
+JS_滚动弹窗表格 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const d = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis)
+    .find(x => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(x.innerText || ''));
+  if (!d) return {scrolled: false, why: 'no-dialog'};
+  const sc = d.querySelector('.vxe-table--body-wrapper')
+          || d.querySelector('.vxe-grid--table-container')
+          || d.querySelector('.vxe-table--body');
+  if (!sc) return {scrolled: false, why: 'no-scroller'};
+  const before = sc.scrollTop;
+  sc.scrollTop = before + Math.max(60, Math.round(sc.clientHeight * 0.85));
+  return {scrolled: sc.scrollTop !== before, top: sc.scrollTop,
+          max: sc.scrollHeight - sc.clientHeight};
+}
+"""
+
+# 把主列表（同样 vxe-table 虚拟滚动）往下滚一屏，用来找还没渲染的教学班行
+JS_滚动主列表 = r"""
+() => {
+  const cands = Array.from(document.querySelectorAll('.vxe-table--body-wrapper, .el-table__body-wrapper, .vxe-grid--table-container'));
+  const vis = cands.filter(el => {
+    const r = el.getBoundingClientRect();
+    return r.width > 100 && r.height > 60;
+  });
+  const sc = vis[vis.length - 1];
+  if (!sc) return {scrolled: false, why: 'no-scroller'};
+  const before = sc.scrollTop;
+  sc.scrollTop = before + Math.max(60, Math.round(sc.clientHeight * 0.85));
+  return {scrolled: sc.scrollTop !== before, top: sc.scrollTop,
+          max: sc.scrollHeight - sc.clientHeight};
+}
+"""
+
+# 登录页的提示（验证码错 / 账号密码错 / 不在名单 等）
+JS_登录消息 = r"""
+() => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const msgs = [];
+  for (const e of document.querySelectorAll('.el-message, .el-form-item__error, .el-notification')) {
+    const t = norm(e);
+    if (t) msgs.push(t);
+  }
+  const hasForm = !!document.querySelector('#vcodeImg')
+    || Array.from(document.querySelectorAll('input')).some(i => /验证码/.test(i.placeholder || ''));
+  return {msg: msgs.join(' | ').slice(0, 200), hasForm: hasForm};
+}
+"""
+
+# 一次调用同时返回：有没有弹窗 / 有没有新提示 / 目标行状态。
+# 分开调 3 次 evaluate 会让页面主线程反复被打断，重渲染时看起来就是「卡一下」。
+JS_轮询状态 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const dlg = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"]'))
+    .filter(vis)
+    .find(x => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(x)));
+  const fresh = [];
+  for (const e of Array.from(document.querySelectorAll('.el-message, .el-notification'))) {
+    if (!e.__seen) fresh.push(norm(e));
+  }
+  const want = parseInt(String(a.seq).replace(/^0+(?=\d)/, ''), 10);
+  let rowState = 'none';
+  for (const tr of Array.from(document.querySelectorAll('tr'))) {
+    const cells = Array.from(tr.querySelectorAll('td'));
+    if (cells.length < 2) continue;
+    const m = norm(cells[0]).match(/^(?:分组\s*)?(\d{1,3})\s*[-－]/);
+    if (!m || parseInt(m[1], 10) !== want) continue;
+    const btns = Array.from(tr.querySelectorAll('button, a, span'));
+    if (btns.some(e => norm(e) === '退选')) { rowState = 'tui'; break; }
+    if (btns.some(e => norm(e) === '选择')) { rowState = 'select'; break; }
+  }
+  return {dialog: !!dlg, toast: fresh.join(' | ').slice(0, 200), row: rowState};
+}
+"""
+
+# 单独读「这一行的单选到底选上没有」——必须等 Vue 重渲染后再读，
+# 不能在 .click() 的同一个 tick 里读（那时 DOM 还是旧值）
+JS_读取选中 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const isChecked = (c) => /checked/.test(c || '') && !/unchecked/.test(c || '');
+  const want = parseInt(String(a.seq).replace(/^0+(?=\d)/, ''), 10);
+  let 兜底 = null;
+  for (const tr of Array.from(document.querySelectorAll('tr'))) {
+    const cells = Array.from(tr.querySelectorAll('td'));
+    if (cells.length < 2) continue;
+    // 列表表格：第 1 格是「分组 03-教师甲」；弹窗表格：第 1 格是单选，第 2 格才是课序号
+    let seqTxt = norm(cells[1]);
+    if (!/^\d{1,3}$/.test(seqTxt)) {
+      const m = norm(cells[0]).match(/^(?:分组\s*)?(\d{1,3})\s*[-－]/);
+      if (!m) continue;
+      seqTxt = m[1];
+    }
+    if (parseInt(seqTxt, 10) !== want) continue;
+
+    const icon = tr.querySelector('.vxe-radio--icon');
+    if (icon) return {row: true, kind: 'vxe', checked: isChecked(icon.className)};
+    const radio = tr.querySelector('input[type=radio]')
+               || tr.querySelector('.el-radio__original');
+    if (radio) return {row: true, kind: 'el', checked: !!radio.checked};
+    const lbl = tr.querySelector('.el-radio.is-checked');
+    if (lbl) return {row: true, kind: 'el', checked: true};
+    // 这一行根本没有单选（是上方列表里的教学班行），先记着，继续往下找
+    if (!兜底) 兜底 = {row: true, kind: 'none', checked: false};
+  }
+  return 兜底 || {row: false, checked: false};
+  return {row: false, checked: false};
+}
+"""
+
+# 关掉残留的选课弹窗（上一轮没关干净的），避免被误当成本轮新弹窗
+JS_关残留弹窗 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const d = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"]'))
+    .filter(vis)
+    .find(x => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(x)));
+  if (!d) return 0;
+  const btns = Array.from(d.querySelectorAll('button, .el-button, span, a'))
+    .filter(vis)
+    .filter(b => tight(b) === '取消');
+  if (btns.length) { btns[0].click(); return 1; }
+  const x = d.querySelector('.el-dialog__headerbtn');
+  if (x) { x.click(); return 1; }
+  return 0;
+}
+"""
+
+# 点弹窗底部按钮（确定/取消）——按钮文案要做「去空白」比对（Element 会渲染成「确 定」）
+JS_点弹窗按钮 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const dlgs = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis)
+    .filter(d => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(norm(d)));
+  if (!dlgs.length) return {state: 'none'};
+  const btns = Array.from(dlgs[0].querySelectorAll('button, .el-button, span, a, div'))
+    .filter(vis)
+    .filter(b => tight(b) === a.text);
+  if (!btns.length) return {state: 'nobtn'};
+  btns.sort((x, y) => {
+    const rx = x.getBoundingClientRect(), ry = y.getBoundingClientRect();
+    return rx.width * rx.height - ry.width * ry.height;
+  });
+  btns[0].click();
+  return {state: 'clicked'};
+}
+"""
+
+# 给「已经存在的」提示条打标记：之后只认新冒出来的那条（不按文本比对，
+# 这样连续两次同样的"人数已满"也能分清是新的还是上一轮残留的）
+JS_标记提示 = r"""
+() => {
+  const els = Array.from(document.querySelectorAll('.el-message, .el-notification'));
+  for (const e of els) e.__seen = 1;
+  return els.length;
+}
+"""
+
+# 读「本轮新出现的」提示条 + 目标行的状态
+JS_结果 = r"""
+(a) => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const fresh = [];
+  for (const e of Array.from(document.querySelectorAll('.el-message, .el-notification'))) {
+    if (!e.__seen) fresh.push(norm(e));
+  }
+  const want = parseInt(String(a.seq).replace(/^0+(?=\d)/, ''), 10);
+  let rowState = 'none';
+  for (const tr of Array.from(document.querySelectorAll('tr'))) {
+    const cells = Array.from(tr.querySelectorAll('td'));
+    if (cells.length < 2) continue;
+    const m = norm(cells[0]).match(/^(?:分组\s*)?(\d{1,3})\s*[-－]/);
+    if (!m || parseInt(m[1], 10) !== want) continue;
+    const btns = Array.from(tr.querySelectorAll('button, a, span'));
+    if (btns.some(e => norm(e) === '退选')) { rowState = 'tui'; break; }
+    if (btns.some(e => norm(e) === '选择')) { rowState = 'select'; break; }
+  }
+  return {
+    toast: fresh.join(' | ').slice(0, 200),
+    row: rowState,
+    loginForm: !!document.querySelector('#vcodeImg'),
+  };
+}
+"""
+
+# 关掉登录后可能的遮挡层：
+#   1) 站点新手引导（「如何切换轮次」1/3，带「跳过」）
+#   2) 公告 / 操作手册 弹窗
+JS_关遮挡 = r"""
+() => {
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  };
+  let closed = 0;
+
+  // 0) Intro.js 新手引导：.introjs-overlay 会拦截所有点击，必须优先干掉
+  const intro = document.querySelector('.introjs-overlay, .introjs-helperLayer');
+  if (intro) {
+    const skip = document.querySelector('.introjs-skipbutton, .introjs-donebutton');
+    if (skip) {
+      skip.click();
+    } else {
+      document.querySelectorAll('.introjs-overlay, .introjs-helperLayer,'
+        + ' .introjs-tooltipReferenceLayer, .introjs-tooltip, .introjs-bullets,'
+        + ' .introjs-arrow').forEach(n => n.remove());
+    }
+    closed++;
+    document.body.classList.remove('introjs-showElement');
+  }
+
+  // 1) 引导层：优先点「跳过」
+  const skips = Array.from(document.querySelectorAll('button, .el-button, span, a, div'))
+    .filter(vis).filter(b => tight(b) === '跳过');
+  if (skips.length) {
+    skips.sort((x, y) => {
+      const rx = x.getBoundingClientRect(), ry = y.getBoundingClientRect();
+      return rx.width * rx.height - ry.width * ry.height;
+    });
+    skips[0].click();
+    closed++;
+  }
+
+  // 2) 公告 / 操作手册 / 轮次说明 弹窗
+  const dlgs = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis);
+  for (const d of dlgs) {
+    const t = tight(d);
+    if (!/公告|操作手册|通知|说明|如何切换轮次|选课提示/.test(t)) continue;
+    const btns = Array.from(d.querySelectorAll('button, .el-button, span, a'))
+      .filter(vis)
+      .filter(b => ['关闭', '取消', '我知道了', '跳过', '确定'].includes(tight(b)));
+    if (btns.length) { btns[0].click(); closed++; }
+  }
+  return closed;
+}
+"""
+
+# 切换顶部标签（推荐课程/方案内课程/...）
+JS_切标签 = r"""
+(a) => {
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const nodes = Array.from(document.querySelectorAll('div, span, a, li'))
+    .filter(vis)
+    .filter(e => tight(e) === a.name);
+  if (!nodes.length) return {state: 'notfound'};
+  nodes.sort((x, y) => {
+    const rx = x.getBoundingClientRect(), ry = y.getBoundingClientRect();
+    return rx.width * rx.height - ry.width * ry.height;
+  });
+  nodes[0].click();
+  return {state: 'clicked'};
+}
+"""
+
+# 导出弹窗的真实结构（解析失败时留证用）
+JS_弹窗结构 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 2 && r.height > 2;
+  };
+  const ds = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
+    .filter(vis);
+  const d = ds.find(x => /\[[^\]]+\]\s*-\s*\d+|是否订购教材/.test(x.innerText || '')) || ds[0];
+  if (!d) return {html: '', tree: 'NO DIALOG'};
+  const out = [];
+  const walk = (el, depth) => {
+    if (depth > 10) return;
+    for (const c of Array.from(el.children)) {
+      const own = Array.from(c.childNodes).filter(n => n.nodeType === 3)
+        .map(n => n.textContent.replace(/\s+/g, ' ').trim()).join('').slice(0, 40);
+      out.push('  '.repeat(depth) + '<' + c.tagName.toLowerCase()
+        + (typeof c.className === 'string' && c.className ? '.' + c.className.trim().split(/\s+/).join('.') : '')
+        + (c.type ? ' type=' + c.type : '')
+        + (c.value ? ' value=' + c.value : '')
+        + (own ? ' | "' + own + '"' : ''));
+      walk(c, depth + 1);
+    }
+  };
+  walk(d, 0);
+  return {html: d.outerHTML, tree: out.join('\n')};
+}
+"""
+
+# 查询后判断列表里有没有这门课：用 textContent（不做布局计算），
+# 比 innerText 便宜得多，避免每次轮询都触发整表重排
+JS_有课程文本 = r"""
+(a) => (document.body.textContent || '').includes('[' + a.courseNo + ']')
+"""
+
+# 列表是否还在加载、一共多少条（「共 N 条」）
+JS_列表状态 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4;
+  };
+  const loading = Array.from(document.querySelectorAll(
+    '.vxe-loading, .el-loading-mask, .is--loading, .vxe-table--loading'))
+    .some(vis);
+  const txt = document.body.textContent || '';
+  const m = txt.match(/共\s*(\d+)\s*条/);
+  return {loading: loading, total: m ? parseInt(m[1], 10) : null};
+}
+"""
+
+# 点「查询」——Element 会把两字按钮渲染成「查 询」，所以按去空白文本找，
+# 且不限定标签名（真实页面里不一定是 <button>），取面积最小的可见元素点击。
+JS_点查询 = r"""
+(a) => {
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+  };
+  const all = Array.from(document.querySelectorAll('button, .el-button, a, span, div, i, p, label'));
+  const exact = all.filter(e => vis(e) && tight(e) === a.text);
+  const pool = exact.length ? exact : all.filter(e => vis(e) && tight(e).includes(a.text));
+  if (!pool.length) {
+    const diag = all.filter(e => (tight(e) || '').includes(a.text)).slice(0, 12)
+      .map(e => ({tag: e.tagName, cls: String(e.className || '').slice(0, 60),
+                  vis: vis(e), txt: tight(e).slice(0, 20)}));
+    return {state: 'notfound', iframes: document.querySelectorAll('iframe').length, diag: diag};
+  }
+  pool.sort((x, y) => {
+    const rx = x.getBoundingClientRect(), ry = y.getBoundingClientRect();
+    return rx.width * rx.height - ry.width * ry.height;
+  });
+  const el = pool[0];
+  el.scrollIntoView({block: 'center'});
+  el.click();
+  return {state: 'clicked', tag: el.tagName, cls: String(el.className || '').slice(0, 60)};
+}
+"""
+
+
+# ------------------------------------------------------------------ 工具
+def 解析结束时间(文本):
+    """支持 '2026-12-08 22:00:00' 或 '22:00:00'（今天）。"""
+    文本 = (文本 or "").strip()
+    if not 文本:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S"):
+        try:
+            return datetime.strptime(文本, fmt)
+        except ValueError:
+            pass
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            t = datetime.strptime(文本, fmt)
+            now = datetime.now()
+            return now.replace(hour=t.hour, minute=t.minute, second=t.second, microsecond=0)
+        except ValueError:
+            pass
+    raise SystemExit(f"配置里的『结束时间』看不懂：{文本}（示例：2026-12-08 22:00:00）")
+
+
+def 载入配置(路径):
+    if not os.path.exists(路径):
+        模板 = dict(默认配置)
+        with open(路径, "w", encoding="utf-8") as f:
+            json.dump(模板, f, ensure_ascii=False, indent=2)
+        日志(f"没有找到 {路径}，已生成配置模板：{os.path.abspath(路径)}")
+        日志("请先填好『账号』『密码』和『课程』再运行（说明见 README.md）。")
+        sys.exit(0)
+
+    with open(路径, "r", encoding="utf-8-sig") as f:
+        cfg = json.load(f)
+
+    for k, v in 默认配置.items():
+        cfg.setdefault(k, v)
+
+    课程表 = []
+    for i, c in enumerate(cfg.get("课程") or [], 1):
+        课程号 = str(c.get("课程号") or "").strip()
+        课序号 = str(c.get("课序号") or "").strip()
+        if not 课程号 or not 课序号:
+            raise SystemExit(f"第 {i} 门课缺少『课程号』或『课序号』：{c}")
+        课程表.append({
+            "课程号": 课程号,
+            "课序号": 课序号,
+            "实验班课序号": (str(c.get("实验班课序号") or "").strip() or None),
+            "名称": str(c.get("名称") or "").strip(),
+        })
+    if not 课程表:
+        raise SystemExit("配置里的『课程』是空的，至少填一门。")
+    cfg["课程"] = 课程表
+    cfg["结束时间"] = 解析结束时间(cfg.get("结束时间"))
+    cfg["模式"] = "单曲循环" if str(cfg.get("模式", "")).strip() == "单曲循环" else "列表循环"
+    cfg["轮询间隔秒"] = max(0.0, float(cfg.get("轮询间隔秒") or 0))
+    cfg["每分钟提交次数"] = max(0, int(cfg.get("每分钟提交次数") or 0))
+    cfg["限速窗口秒"] = max(1.0, float(cfg.get("限速窗口秒") or 60))
+    cfg["提交模式"] = 2 if str(cfg.get("提交模式") or "1").strip() == "2" else 1
+    return cfg
+
+
+# ------------------------------------------------------------------ 验证码识别
+_OCR = {"obj": None, "tried": False}
+
+
+def 取OCR():
+    """按需加载 ddddocr；没装就返回 None（自动登录自动降级为人工）。"""
+    if _OCR["obj"] is not None:
+        return _OCR["obj"]
+    if _OCR["tried"]:
+        return None
+    _OCR["tried"] = True
+    try:
+        import ddddocr  # noqa: F401
+        _OCR["obj"] = ddddocr.DdddOcr(show_ad=False)
+        日志("验证码识别引擎（ddddocr）已就绪。")
+    except Exception as e:
+        日志(f"没有可用的验证码识别库（{e}），自动登录关闭，改为人工输入。", "! ")
+        _OCR["obj"] = None
+    return _OCR["obj"]
+
+
+def 关闭浏览器密码弹窗():
+    """关掉 Chrome 的「要保存密码吗？」气泡。
+
+    那是浏览器原生 UI，不在页面 DOM 里，脚本点不到，只能改它的偏好设置。
+    """
+    prefs = os.path.join(配置目录, "Default", "Preferences")
+    try:
+        os.makedirs(os.path.dirname(prefs), exist_ok=True)
+        data = {}
+        if os.path.exists(prefs):
+            try:
+                with open(prefs, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+        data["credentials_enable_service"] = False
+        data.setdefault("profile", {})["password_manager_enabled"] = False
+        data["profile"]["password_manager_leak_detection"] = False
+        data.setdefault("autofill", {})["profile_enabled"] = False
+        with open(prefs, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+        return True
+    except Exception as e:
+        日志(f"关闭浏览器密码保存气泡失败（不影响抢课）：{e}", "! ")
+        return False
+
+
+# ------------------------------------------------------------------ 限速
+class 限速器:
+    """滑动窗口限速：任意「窗口秒」内最多提交 N 次，超了就等到配额恢复。
+
+    N <= 0 表示不限速。抢课这种高频动作很容易触发服务端风控，
+    默认 10 次/分钟；被制裁过就再调低。
+    """
+
+    def __init__(self, 上限, 窗口秒=60.0):
+        self.上限 = max(0, int(上限 or 0))
+        self.窗口 = max(0.5, float(窗口秒 or 60.0))
+        self.记录 = []
+        self.总提交 = 0
+        self.总等待 = 0.0
+
+    def 等待(self):
+        """提交前调用；配额不足就睡到够为止，返回这次等了多久。"""
+        if self.上限 <= 0:
+            self.记录.append(time.time())
+            self.总提交 += 1
+            return 0.0
+
+        累计 = 0.0
+        提示过 = False
+        while True:
+            现在 = time.time()
+            self.记录 = [t for t in self.记录 if 现在 - t < self.窗口]
+            if len(self.记录) < self.上限:
+                break
+            需等 = self.窗口 - (现在 - self.记录[0]) + 0.05
+            if not 提示过:
+                日志(f"  限速：最近 {int(self.窗口)} 秒已提交 {len(self.记录)} 次"
+                     f"（上限 {self.上限}），等 {需等:.1f} 秒", "⏳ ")
+                提示过 = True
+            睡 = max(0.05, min(需等, 5.0))
+            time.sleep(睡)
+            累计 += 睡
+
+        self.记录.append(time.time())
+        self.总提交 += 1
+        self.总等待 += 累计
+        return 累计
+
+
+# ------------------------------------------------------------------ 主体
+class 抢课:
+    def __init__(self, cfg, 检查模式=False):
+        self.cfg = cfg
+        self.检查 = 检查模式
+        self.page = None
+        self.统计 = {}
+        for c in cfg["课程"]:
+            self.统计[c["课程号"]] = {"状态": "待抢", "尝试": 0, "提示": "",
+                                      "开始": None, "连续失败": 0}
+        self._已导出 = set()
+        self.起始时刻 = time.time()
+        self.限速 = 限速器(cfg.get("每分钟提交次数") or 0, cfg.get("限速窗口秒") or 60)
+
+    # -------------------------------------------------- 自动登录
+    def 读验证码图(self):
+        """返回 (src, 图片字节)；读不到返回 (None, None)。"""
+        try:
+            src = self.page.get_attribute("#vcodeImg", "src") or ""
+        except Exception:
+            return None, None
+        if not src.startswith("data:image"):
+            return None, None
+        try:
+            return src, base64.b64decode(src.split(",", 1)[1])
+        except Exception:
+            return None, None
+
+    def 刷新验证码(self, 旧src):
+        """点「换一张」（页面上是 @click="initCaptcha" 的容器）。"""
+        if not 旧src:
+            return False
+        try:
+            self.page.evaluate(
+                "() => { const d = document.querySelector('.login-loginForm-verifyCode');"
+                " if (d) d.click(); }")
+        except Exception:
+            return False
+        for _ in range(20):
+            self.page.wait_for_timeout(100)
+            try:
+                新 = self.page.get_attribute("#vcodeImg", "src") or ""
+            except Exception:
+                continue
+            if 新 and 新 != 旧src:
+                self.page.wait_for_timeout(120)   # 等 Vue 把新图渲染完
+                return True
+        return False
+
+    def 填验证码(self, 码):
+        """填验证码并回读确认。
+
+        坑：填进去之后 Vue 可能因为换图/重渲染把输入框重置，表现为服务端回
+        「验证码不能为空」。所以填完要等一下再回读，不一致就重填，最后再确认一次。
+        """
+        选择器 = 'input[placeholder*="验证码"]'
+        for _ in range(4):
+            try:
+                self.page.fill(选择器, 码)
+                self.page.wait_for_timeout(120)     # 给 Vue 一次重渲染的机会
+                实际 = (self.page.input_value(选择器) or "").strip()
+            except Exception:
+                return False
+            if 实际 == 码:
+                return True
+            self.page.wait_for_timeout(60)
+        return False
+
+    def 验证码还在(self, 码):
+        try:
+            return (self.page.input_value('input[placeholder*="验证码"]') or "").strip() == 码
+        except Exception:
+            return False
+
+    def 自动登录(self):
+        """用配置里的账号密码自动登录；验证码用 ddddocr 识别，错了换一张重试。"""
+        账号 = str(self.cfg.get("账号") or "").strip()
+        密码 = str(self.cfg.get("密码") or "")
+        if not 账号 or not 密码:
+            return False
+        ocr = 取OCR()
+        if ocr is None:
+            return False
+
+        次数 = max(1, int(self.cfg.get("验证码重试次数") or 5))
+        日志(f"自动登录：账号 {账号}，验证码最多试 {次数} 次。")
+        for 次 in range(1, 次数 + 1):
+            try:
+                if self.页面状态().get("loggedIn"):
+                    return True
+                self.page.fill('input[placeholder*="用户名"]', 账号)
+                self.page.fill('input[placeholder*="密码"]', 密码)
+            except Exception as e:
+                日志(f"  填账号密码失败：{e}", "! ")
+                return False
+
+            src, 图 = self.读验证码图()
+            if 图 is None:
+                日志("  读不到验证码图片", "! ")
+                return False
+            码 = ocr.classification(图)
+            if len(码) != 4:
+                日志(f"  第 {次} 次识别成 {码!r}（长度不对），换一张。", "» ")
+                self.刷新验证码(src)
+                continue
+            if not self.填验证码(码):
+                日志(f"  第 {次} 次验证码没填进去，换一张重试。", "» ")
+                self.刷新验证码(src)
+                continue
+
+            # 点之前再确认一次：值还在才点，否则重填
+            if not self.验证码还在(码):
+                self.page.fill('input[placeholder*="验证码"]', 码)
+                self.page.wait_for_timeout(100)
+                if not self.验证码还在(码):
+                    日志(f"  第 {次} 次验证码填不稳，换一张重试。", "» ")
+                    self.刷新验证码(src)
+                    continue
+
+            self.page.evaluate(JS_点查询, {"text": "登录"})
+
+            消息 = ""
+            t0 = time.time()
+            while time.time() - t0 < 8:
+                try:
+                    if self.页面状态().get("loggedIn"):
+                        日志(f"自动登录成功（验证码 {码}）。", "✔ ")
+                        return True
+                    消息 = (self.page.evaluate(JS_登录消息) or {}).get("msg") or 消息
+                except Exception:
+                    pass
+                if 消息:
+                    break
+                self.page.wait_for_timeout(120)
+
+            if not 消息:
+                日志(f"  第 {次} 次点登录后没反应，重试。", "» ")
+                self.刷新验证码(src)
+                continue
+            if "验证码" in 消息 or "动态码" in 消息:
+                日志(f"  第 {次} 次验证码被判错（{消息}），换一张重试。", "» ")
+                self.刷新验证码(src)
+                continue
+
+            # 账号/密码/名单类错误：重试没有意义，也别把账号试到锁定
+            if "维护" in 消息:
+                日志("站点回「系统维护中」——这通常就是限流/临时封，等 5~30 分钟再试，"
+                     "期间别再频繁请求。", "!")
+            else:
+                日志(f"自动登录失败：{消息}", "! ")
+            return False
+
+        日志("自动登录多次未成功，转人工登录。", "! ")
+        return False
+
+    # -------------------------------------------------- 基础页面能力
+    def 页面状态(self):
+        return self.page.evaluate(JS_状态)
+
+    def 等到登录页跳转(self, 超时秒=1800):
+        t0 = time.time()
+        提示过 = False
+        轮次提示过 = False
+        while time.time() - t0 < 超时秒:
+            try:
+                st = self.页面状态()
+            except Exception:
+                self.page.wait_for_timeout(300)
+                continue
+            if st.get("loggedIn"):
+                if 提示过:
+                    日志("检测到已跳转，进入选课页。", "✔ ")
+                日志(f"当前页面：{st.get('url')}")
+                return True
+            if not 轮次提示过:
+                try:
+                    有轮次框 = self.page.evaluate(
+                        "() => Array.from(document.querySelectorAll('.el-dialog, [role=dialog]'))"
+                        ".some(d => /轮次/.test(d.innerText || '')"
+                        " && d.getBoundingClientRect().width > 10)")
+                except Exception:
+                    有轮次框 = False
+                if 有轮次框:
+                    日志("弹出「选择轮次」窗口，请手动选一个轮次，选完脚本自动继续。")
+                    轮次提示过 = True
+            if not 提示过:
+                日志("请在浏览器里完成登录（账号 / 密码 / 验证码），脚本只等跳转，不碰输入框。")
+                提示过 = True
+            self.page.wait_for_timeout(500)
+        return False
+
+    def 确保登录(self):
+        """掉登录时停下来等用户重新登录。"""
+        st = self.页面状态()
+        if st.get("loggedIn") and not st.get("hasLoginForm"):
+            return True
+        日志("检测到登录态失效（页面回到登录页或跳转到统一认证）。", "! ")
+        日志("请在浏览器窗口里重新登录，脚本会自动继续…", "! ")
+        return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
+
+    def 关公告(self):
+        """关掉新手引导、公告、操作手册这类遮挡层。"""
+        try:
+            n = self.page.evaluate(JS_关遮挡)
+            if n:
+                日志(f"关掉了 {n} 个遮挡弹层（引导/公告）。")
+                self.page.wait_for_timeout(250)
+        except Exception:
+            pass
+
+    def 切标签(self):
+        标签 = (self.cfg.get("标签") or "").strip()
+        if not 标签:
+            return
+        try:
+            r = self.page.evaluate(JS_切标签, {"name": 标签})
+            if r.get("state") == "clicked":
+                日志(f"已切到「{标签}」标签。")
+                self.page.wait_for_timeout(600)
+        except Exception:
+            pass
+
+    def 搜索框(self):
+        for sel in ('input[placeholder*="课程号"]', 'input[placeholder*="关键词"]',
+                    'input[placeholder*="课程名"]'):
+            loc = self.page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                return loc
+        return None
+
+    def 查询按钮(self):
+        for sel in ('button:has-text("查询")', 'button:has-text("搜索")'):
+            loc = self.page.locator(sel).first
+            if loc.count() and loc.is_visible():
+                return loc
+        return None
+
+    def 等列表空闲(self, 最多秒=2.0):
+        """表格还在 loading 时点「查询」，点击会被吞掉，所以先等它闲下来。"""
+        t0 = time.time()
+        while time.time() - t0 < 最多秒:
+            try:
+                if not (self.page.evaluate(JS_列表状态) or {}).get("loading"):
+                    return
+            except Exception:
+                return
+            self.page.wait_for_timeout(100)
+
+    def 查询课程(self, 课程号, 每轮秒=1.5, 最多点=3, 最多试=2):
+        """填课程号 -> 点查询 -> 等列表出现这门课。
+
+        两个真实坑：
+          1) 表格还在 loading 时点「查询」，点击会被吞 -> 先等列表空闲
+          2) 搜索框有 debounce，填完立刻点会用「旧关键词」查询
+             -> 填完停 250ms；万一还没生效，再点一次「查询」即可（不必重新填）
+        所以单轮只等 1.5 秒，没结果显示就再点，最多点 3 次，比干等 12 秒快得多。
+        """
+        box = self.搜索框()
+        if box is None:
+            # 可能被引导层/公告挡住了，先清一次再找
+            self.关公告()
+            self.page.wait_for_timeout(200)
+            box = self.搜索框()
+        if box is None:
+            self.导出调试("找不到搜索框")
+            return False, "找不到搜索框（页面结构可能变了）"
+
+        零条 = False
+        for 次 in range(1, 最多试 + 1):
+            self.等列表空闲()
+            try:
+                box.click(timeout=4000)   # 超时短一点：被遮罩挡住时能快速落到兜底
+                box.fill(课程号, timeout=4000)
+                实际 = (box.input_value() or "").strip()
+                if 实际 != 课程号:
+                    box.fill("")
+                    box.type(课程号, delay=0)
+                    实际 = (box.input_value() or "").strip()
+                if 实际 != 课程号:
+                    return False, f"搜索框写入失败（框里是 {实际!r}）"
+            except Exception as e:
+                if "intercepts pointer events" in str(e) or "Timeout" in str(e):
+                    self.关公告()
+                    self.page.wait_for_timeout(200)
+                    box = self.搜索框()
+                    if box is None:
+                        return False, f"填写搜索框失败：{e}"
+                    continue
+                return False, f"填写搜索框失败：{e}"
+
+            # 搜索框是「失焦才提交关键词」的：不 blur 的话第一次点查询用的还是旧值
+            try:
+                self.page.evaluate(
+                    "() => { const e = document.activeElement; if (e && e.blur) e.blur(); }")
+            except Exception:
+                pass
+            self.page.wait_for_timeout(150)
+
+            for 点 in range(1, 最多点 + 1):
+                r = self.page.evaluate(JS_点查询, {"text": "查询"})
+                if r.get("state") != "clicked":
+                    诊断 = (f"（候选 {r.get('diag')}，iframe {r.get('iframes')} 个）"
+                            if r.get("diag") else "")
+                    self.导出调试("找不到查询按钮")
+                    return False, f"找不到「查询」按钮{诊断}"
+
+                t0 = time.time()
+                while time.time() - t0 < 每轮秒:
+                    self.page.wait_for_timeout(120)
+                    try:
+                        st = self.page.evaluate(JS_列表状态) or {}
+                    except Exception:
+                        st = {}
+                    条 = st.get("total")
+                    # 默认列表有十几门课，光「页面里有这个课程号」是假象；
+                    # 必须等列表真的被筛选到只剩少数几条，才算查询生效
+                    if 条 is not None and 条 <= 5:
+                        try:
+                            if self.page.evaluate(JS_有课程文本, {"courseNo": 课程号}):
+                                self.page.wait_for_timeout(100)
+                                return True, ""
+                        except Exception:
+                            pass
+                    if 条 == 0 and time.time() - t0 > 0.8:
+                        零条 = True
+                        break
+                if 零条:
+                    break
+            if 零条:
+                break
+            if 零条:
+                break
+
+        if 零条:
+            标签 = self.cfg.get("标签") or "当前标签"
+            self.导出调试(f"查不到_{课程号}")
+            return False, f"「{标签}」里没有 {课程号}（共 0 条），换标签或核对课程号"
+        self.导出调试(f"查不到_{课程号}")
+        return False, f"点了 {最多点} 次「查询」都没出现 [{课程号}]（列表没刷新？）"
+
+    def 导出调试(self, 名称):
+        """把当前页面结构和截图存下来，方便排查元素定位问题（同名只导一次）。"""
+        安全名 = re.sub(r"[^\w\u4e00-\u9fa5]+", "_", 名称)[:30]
+        if 安全名 in self._已导出:
+            return
+        self._已导出.add(安全名)
+        try:
+            os.makedirs(调试目录, exist_ok=True)
+            html路径 = os.path.join(调试目录, f"{安全名}.html")
+            with open(html路径, "w", encoding="utf-8") as f:
+                f.write(self.page.content())
+            png路径 = os.path.join(调试目录, f"{安全名}.png")
+            self.page.screenshot(path=png路径, full_page=False)
+            日志(f"  已导出页面结构：{os.path.abspath(html路径)}", "» ")
+            日志(f"  已导出截图：{os.path.abspath(png路径)}", "» ")
+        except Exception as e:
+            日志(f"  导出调试现场失败：{e}", "! ")
+
+    def 弹窗实验班(self, 最多秒=4.0):
+        """返回 (实验班行, 有表头)。
+
+        - 有行：正常，就是实验班列表
+        - 无行但「有课序号表头」：表还在加载，继续等（不能当成没有实验班）
+        - 无行且无表头，且等过一小会儿：确认框，这课确实没有实验班
+        """
+        t0 = time.time()
+        最后 = {"dialog": False, "hasHeader": False, "rows": []}
+        while time.time() - t0 < 最多秒:
+            try:
+                最后 = self.page.evaluate(JS_弹窗实验班) or 最后
+            except Exception:
+                pass
+            rows = 最后.get("rows") or []
+            if rows:
+                return rows, True
+            if not 最后.get("hasHeader") and time.time() - t0 > 0.5:
+                return [], False
+            self.page.wait_for_timeout(100)
+        return [], bool(最后.get("hasHeader"))
+
+    def 处理弹窗(self, 配置实验班):
+        """结尾一律点「确定」提交。
+
+        选实验班的规则：
+          1) 预设有空位        -> 选预设
+          2) 预设满了、别人有空 -> 改选有空位的
+          3) 全满了            -> 仍选预设，照常提交（守位/碰运气）
+          4) 没有实验班表      -> 什么都不选，直接确定
+        """
+        行, 有表头 = self.弹窗实验班()
+
+        def 点确定(备注=""):
+            等 = self.限速.等待()   # 配额不足就在这里等，别硬冲
+            if 等:
+                备注 = (备注 + f"（限速等待 {等:.0f}s）") if 备注 else f"（限速等待 {等:.0f}s）"
+            btn = self.page.evaluate(JS_点弹窗按钮, {"text": "确定"})
+            if btn.get("state") != "clicked":
+                return False, "弹窗里点不到「确定」"
+            return True, 备注
+
+        if not 行:
+            if 有表头:
+                日志("  实验班表迟迟没出数据，按规则先直接点「确定」提交。", "! ")
+                self.导出弹窗("实验班表未加载")
+                return 点确定("（实验班表未加载，未选实验班直接提交）")
+            日志("  弹窗里没有实验班表（该课无实验），直接点「确定」。", "» ")
+            return 点确定()
+
+        if not 配置实验班:
+            日志("  配置没写实验班，自动挑一个。", "! ")
+
+        pick = {}
+        for _ in range(12):
+            pick = self.page.evaluate(
+                JS_勾选实验班,
+                {"labSeq": 配置实验班,
+                 "allowReplace": bool(self.cfg.get("实验班可替换"))},
+            )
+            st = pick.get("state")
+            if st in ("norows", "none"):
+                self.page.wait_for_timeout(120)
+                continue
+            break
+
+        st = pick.get("state")
+        if st != "picked":
+            # 选不上也照样提交，不空转
+            日志(f"  实验班没选上（{st}），仍点「确定」提交。", "! ")
+            self.导出弹窗(st)
+            return 点确定(f"（实验班未选中：{st}，已直接提交）")
+
+        if pick.get("full"):
+            if int(self.cfg.get("提交模式") or 1) == 2:
+                # 模式2：实验班全满 = 明显选不上，别浪费一次提交
+                self.page.evaluate(JS_点弹窗按钮, {"text": "取消"})
+                self.page.wait_for_timeout(120)
+                return False, "实验班全部满员（模式2：不提交，等放位）"
+            日志(f"  所有实验班都满员，仍按预设 {pick.get('seq')} 提交。", "» ")
+        elif pick.get("replaced"):
+            日志(f"  预设实验班满了，改选有空位的 {pick.get('seq')}。", "» ")
+
+        # 点完等 Vue 重渲染，再单独读一次选中态（同一 tick 里读到的是旧值）
+        self.page.wait_for_timeout(150)
+        chk = self.page.evaluate(JS_读取选中, {"seq": pick.get("seq")})
+        if not chk.get("checked"):
+            self.page.evaluate(JS_勾选实验班,
+                               {"labSeq": pick.get("seq"), "allowReplace": False})
+            self.page.wait_for_timeout(150)
+            chk = self.page.evaluate(JS_读取选中, {"seq": pick.get("seq")})
+        日志(f"  已勾选实验班 {pick.get('seq')}。" if chk.get("checked")
+             else "  警告：单选看起来没选上，仍提交一次。",
+             "» " if chk.get("checked") else "! ")
+
+        return 点确定()
+
+    def 定位教学班(self, 课序号, 最多滚动=8):
+        """在主列表里找课序号对应的行；vxe 虚拟滚动只渲染可视区，找不到就往下滚再找。"""
+        probe = self.page.evaluate(JS_探测行, {"seq": 课序号})
+        for _ in range(最多滚动):
+            if probe.get("state") in ("found", "already"):
+                return probe
+            滚 = self.page.evaluate(JS_滚动主列表)
+            if not 滚.get("scrolled"):
+                break
+            self.page.wait_for_timeout(120)
+            probe = self.page.evaluate(JS_探测行, {"seq": 课序号})
+        return probe
+
+    def 轮询状态(self, 课序号):
+        """一次调用拿到 弹窗/新提示/行状态，减少对页面主线程的打断。"""
+        return self.page.evaluate(JS_轮询状态, {"seq": 课序号})
+
+    def 读结果(self, 课序号):
+        return self.page.evaluate(JS_结果, {"seq": 课序号})
+
+    def 标记旧提示(self):
+        """给当前已存在的提示条打标记，之后只认新出现的（瞬时完成，不用等它消失）。"""
+        try:
+            return self.page.evaluate(JS_标记提示)
+        except Exception:
+            return 0
+
+    # -------------------------------------------------- 一次完整尝试
+    def 抢一次(self, 课程):
+        课程号 = 课程["课程号"]
+        课序号 = 课程["课序号"]
+        实验班 = 课程["实验班课序号"]
+        统计 = self.统计[课程号]
+        统计["尝试"] += 1
+        if 统计["开始"] is None:
+            统计["开始"] = time.time()
+
+        if not self.确保登录():
+            return False, "登录态失效且等待超时"
+
+        # 上一轮没关干净的弹窗会挡住本轮操作，也会被误判成本轮的新弹窗
+        try:
+            if self.page.evaluate(JS_弹窗).get("state") == "open":
+                if self.page.evaluate(JS_关残留弹窗):
+                    日志("  关掉了上一轮残留的选课弹窗。", "» ")
+                    self.page.wait_for_timeout(200)
+        except Exception:
+            pass
+
+        self.标记旧提示()
+        ok, 原因 = self.查询课程(课程号)
+        if not ok:
+            return False, 原因
+
+        probe = self.定位教学班(课序号)
+        if probe.get("state") == "already":
+            return True, "此前已选上（行内是『退选』）"
+        if probe.get("state") != "found":
+            return False, f"列表里找不到课序号 {课序号}（{probe.get('state')}）"
+
+        # 模式2：教学班已经满员 -> 明显选不上，连弹窗都不用开，也不提交
+        if int(self.cfg.get("提交模式") or 1) == 2 and probe.get("hasRoom") is False:
+            return False, f"教学班已满（{probe.get('cap')}），模式2 跳过不提交"
+
+        click = self.page.evaluate(JS_点选择, {"seq": 课序号})
+        if click.get("state") == "already":
+            return True, "此前已选上"
+        if click.get("state") != "clicked":
+            return False, f"点不到「选择」（{click.get('state')}）"
+
+        弹窗出现 = False
+        本轮结果 = {}
+        # 点完「选择」两种课都会弹窗：
+        #   有实验班的课 -> 弹窗里是一张带「课序号」的实验班表
+        #   没实验班的课 -> 弹窗只是个确认框（教材 + 确定）
+        # 所以能不能选实验班，取决于弹窗里有没有实验班行，而不是弹不弹窗。
+        t0 = time.time()
+        while time.time() - t0 < 5:
+            本轮结果 = self.轮询状态(课序号)
+            if 本轮结果.get("dialog"):
+                弹窗出现 = True
+                break
+            if 本轮结果.get("toast") or 本轮结果.get("row") == "tui":
+                break
+            self.page.wait_for_timeout(100)
+
+        if 弹窗出现:
+            ok, 原因 = self.处理弹窗(实验班)
+            if not ok:
+                return False, 原因
+
+        # 等结果（沿用上一步已经读到的提示，避免重复等待）
+        提示 = (本轮结果 or {}).get("toast") or ""
+        if 提示:
+            if any(k in 提示 for k in ("选择成功", "选课成功", "成功")):
+                return True, 提示
+            if any(k in 提示 for k in ("满", "异常", "失败", "冲突", "上限", "已选",
+                                       "请选择", "未选择", "必选")):
+                return False, 提示
+
+        t0 = time.time()
+        while time.time() - t0 < 12:
+            r = self.轮询状态(课序号)
+            if r.get("row") == "tui":
+                return True, "行内已变成『退选』"
+            if r.get("toast"):
+                提示 = r["toast"]
+                if any(k in 提示 for k in ("选择成功", "选课成功", "成功")):
+                    return True, 提示
+                if any(k in 提示 for k in ("满", "异常", "失败", "冲突", "上限", "已选",
+                                           "请选择", "未选择", "必选")):
+                    return False, 提示
+            self.page.wait_for_timeout(120)
+
+        if 提示:
+            return False, 提示
+        return False, "点击后无任何提示（超时）"
+
+    # -------------------------------------------------- 只检查不提交
+    def 检查一次(self, 课程):
+        课程号 = 课程["课程号"]
+        课序号 = 课程["课序号"]
+        实验班 = 课程["实验班课序号"]
+
+        ok, 原因 = self.查询课程(课程号)
+        if not ok:
+            return f"✘ {原因}"
+
+        probe = self.定位教学班(课序号)
+        if probe.get("state") == "already":
+            return "✔ 已选上"
+        if probe.get("state") != "found":
+            return f"✘ 找不到课序号 {课序号}（{probe.get('state')}）"
+
+        # 两种课都会弹窗，所以统一点开看一眼，再点「取消」退出（不提交）
+        click = self.page.evaluate(JS_点选择, {"seq": 课序号})
+        if click.get("state") != "clicked":
+            return f"✘ 点不到「选择」（{click.get('state')}）"
+
+        有弹窗 = False
+        t0 = time.time()
+        while time.time() - t0 < 4:
+            if self.page.evaluate(JS_弹窗).get("state") == "open":
+                有弹窗 = True
+                break
+            self.page.wait_for_timeout(200)
+
+        if not 有弹窗:
+            return "⚠ 点「选择」后没有弹窗（可能已直接提交），请回页面确认"
+
+        rows, 有表头 = self.弹窗实验班()
+        self.page.evaluate(JS_点弹窗按钮, {"text": "取消"})
+        self.page.wait_for_timeout(250)
+
+        if not rows:
+            if 有表头:
+                return "⚠ 弹窗里有实验班表头但没加载出数据，重跑一次检查"
+            if 实验班:
+                return (f"⚠ 该课弹窗里没有实验班表（这门课没有实验？），"
+                        f"但配置写了实验班 {实验班}，建议删掉该项")
+            return "✔ 无实验班（弹窗是确认框），配置正确"
+
+        清单 = "、".join(f"{r['seq']}({r['cap']})" for r in rows)
+        if not 实验班:
+            return f"⚠ 该课有实验班表，但配置没写；可选：{清单}"
+        命中 = [r for r in rows if int(r["seq"]) == int(实验班)]
+        if not 命中:
+            return f"✘ 弹窗里没有实验班 {实验班}；可选：{清单}"
+        return (f"✔ 实验班 {实验班} 存在，当前 {命中[0]['cap']}，"
+                f"有空位={命中[0]['hasRoom']}")
+
+    # -------------------------------------------------- 主循环
+    def 跑起来(self):
+        cfg = self.cfg
+        课程表 = cfg["课程"]
+
+        结束 = cfg["结束时间"]
+        if 结束 and datetime.now() >= 结束:
+            raise SystemExit(f"配置的结束时间 {结束} 已经过了，先改配置再跑。")
+
+        模式 = cfg["模式"]
+        间隔 = cfg["轮询间隔秒"]
+        日志("=" * 64)
+        日志(f"模式：{模式}    轮次间隔：{间隔} 秒    实验班可替换：{cfg.get('实验班可替换')}")
+        限 = cfg.get("每分钟提交次数") or 0
+        日志(f"限速：{'不限制' if 限 <= 0 else f'每 {int(cfg.get('限速窗口秒') or 60)} 秒最多提交 {限} 次'}")
+        提交模式 = int(cfg.get("提交模式") or 1)
+        日志("提交模式：{}".format(
+            "1（无论满不满都提交）" if 提交模式 == 1
+            else "2（教学班或实验班满了就不提交，省请求避风控）"))
+        日志(f"结束时间：{结束 or '不限制'}")
+        for c in 课程表:
+            日志(f"  目标：课程号 {c['课程号']}  课序号 {c['课序号']}"
+                 f"  实验班 {c['实验班课序号'] or '无'}")
+        日志("=" * 64)
+
+        with sync_playwright() as p:
+            关闭浏览器密码弹窗()
+            try:
+                ctx = p.chromium.launch_persistent_context(
+                    配置目录,
+                    headless=False,
+                    channel="chrome",
+                    viewport={"width": 1500, "height": 950},
+                    locale="zh-CN",
+                    timezone_id="Asia/Shanghai",
+                    # 默认是关沙箱，浏览器顶部会挂一条「--no-sandbox 不受支持」警告条，
+                    # 打开沙箱就没这条了，也更安全
+                    chromium_sandbox=True,
+                    args=[
+                        "--disable-blink-features=AutomationControlled",
+                        # 顺手压掉「保存密码」气泡（Prefs 里也关了，这里是双保险）
+                        "--disable-save-password-bubble",
+                        "--disable-features=PasswordManagerEnabled,AutofillServerCommunication",
+                    ],
+                )
+            except Exception as e:
+                raise SystemExit(f"启动浏览器失败（是否有另一个窗口占用了 {配置目录}？）：{e}")
+
+            page = ctx.pages[0] if ctx.pages else ctx.new_page()
+            self.page = page
+            page.goto(cfg.get("入口") or 入口, wait_until="domcontentloaded", timeout=60000)
+
+            # 先试自动登录（配置了账号密码才试），不行再转人工
+            已登录 = False
+            if cfg.get("自动登录") and cfg.get("账号") and cfg.get("密码"):
+                try:
+                    已登录 = self.自动登录()
+                except Exception as e:
+                    日志(f"自动登录出错（转人工）：{e}", "! ")
+                    已登录 = False
+                if not 已登录:
+                    日志("自动登录没成功，请在浏览器窗口里手工登录。", "! ")
+
+            if not 已登录:
+                if not self.等到登录页跳转(cfg.get("重新登录等待秒", 1800)):
+                    raise SystemExit("等登录跳转超时，退出。")
+
+            日志("已进入选课页，开始工作。")
+            self.page.wait_for_timeout(300)
+            self.关公告()
+            self.切标签()
+
+            if self.检查:
+                self.跑检查(课程表)
+                self.收尾(ctx, page, 检查=True)
+                return
+
+            self.跑轮询(课程表, 模式, 间隔, 结束)
+            self.收尾(ctx, page)
+
+    def 跑检查(self, 课程表):
+        日志("-" * 64)
+        日志("检查模式：只验证课程号/课序号/实验班课序号，不提交选课。")
+        for c in 课程表:
+            日志(f"检查 {c['课程号']} / {c['课序号']} …")
+            try:
+                结论 = self.检查一次(c)
+            except Exception as e:
+                结论 = f"✘ 异常：{e}"
+            日志(f"  {结论}")
+            self.统计[c["课程号"]]["状态"] = 结论
+        self.关公告()
+
+    def 跑轮询(self, 课程表, 模式, 间隔, 结束):
+        轮次 = 0
+        while True:
+            if 结束 and datetime.now() >= 结束:
+                日志(f"到达结束时间 {结束}，停止轮询。", "■ ")
+                break
+            未完成 = [c for c in 课程表
+                    if self.统计[c["课程号"]]["状态"] not in ("已选上", "跳过")]
+            if not 未完成:
+                日志("没有待抢的课程了，收工。", "★ ")
+                break
+
+            轮次 += 1
+            目标 = 未完成[:1] if 模式 == "单曲循环" else 未完成
+            日志(f"—— 第 {轮次} 轮，待抢 {len(未完成)} 门："
+                 + "、".join(f"{c['课程号']}/{c['课序号']}" for c in 目标))
+
+            for c in 目标:
+                if 结束 and datetime.now() >= 结束:
+                    break
+                统计 = self.统计[c["课程号"]]
+                t_one = time.time()
+                try:
+                    ok, 原因 = self.抢一次(c)
+                except Exception as e:
+                    日志(f"  异常：{e}", "! ")
+                    traceback.print_exc()
+                    self.截图(f"异常_{c['课程号']}")
+                    ok, 原因 = False, f"异常：{type(e).__name__}"
+                耗时 = time.time() - t_one
+                统计["提示"] = 原因
+                if ok:
+                    统计["状态"] = "已选上"
+                    统计["连续失败"] = 0
+                    日志(f"  ✔ [{c['课程号']}/{c['课序号']}] 成功（{耗时:.1f}s）：{原因}", "★ ")
+                    # 选上后页面要重渲染列表，别马上去点它，留一点时间给它
+                    self.page.wait_for_timeout(250)
+                else:
+                    统计["连续失败"] += 1
+                    # 查不到课 = 配置写错（课程号错/不在这个标签），别拿整个时段空转
+                    查不到 = ("共 0 条" in 原因) or ("都没出现" in 原因)
+                    if 查不到 and 统计["连续失败"] >= 6:
+                        统计["状态"] = "跳过"
+                        日志(f"  ! [{c['课程号']}/{c['课序号']}] 连续 {统计['连续失败']} 次"
+                             f"都查不到，判定为配置有误，跳过这门课。", "! ")
+                    else:
+                        日志(f"  ✘ [{c['课程号']}/{c['课序号']}] 未成功（{耗时:.1f}s）：{原因}")
+                self.page.wait_for_timeout(int(间隔 * 1000) if 间隔 > 0 else 0)
+
+            self.page.wait_for_timeout(int(间隔 * 1000) if 间隔 > 0 else 0)
+
+    def 导出弹窗(self, 标记):
+        """弹窗结构没解析出来时，把真实 DOM 存下来，便于精确修选择器。"""
+        名 = f"弹窗结构_{标记}"
+        if 名 in self._已导出:
+            return
+        self._已导出.add(名)
+        try:
+            os.makedirs(调试目录, exist_ok=True)
+            d = self.page.evaluate(JS_弹窗结构)
+            html路径 = os.path.join(调试目录, f"{名}.html")
+            with open(html路径, "w", encoding="utf-8") as f:
+                f.write(d.get("html") or "<!-- 没抓到弹窗 -->")
+            树路径 = os.path.join(调试目录, f"{名}.txt")
+            with open(树路径, "w", encoding="utf-8") as f:
+                f.write(d.get("tree") or "")
+            日志(f"  弹窗结构已导出：{os.path.abspath(html路径)}", "» ")
+            日志(f"  弹窗结构树已导出：{os.path.abspath(树路径)}", "» ")
+        except Exception as e:
+            日志(f"  导出弹窗结构失败：{e}", "! ")
+
+    def 截图(self, 名称):
+        try:
+            os.makedirs(调试目录, exist_ok=True)
+            路径 = os.path.join(调试目录, f"{名称}_{datetime.now().strftime('%H%M%S')}.png")
+            self.page.screenshot(path=路径, full_page=False)
+            日志(f"  已截图：{os.path.abspath(路径)}")
+        except Exception:
+            pass
+
+    # -------------------------------------------------- 汇总
+    def 汇总(self):
+        总 = len(self.cfg["课程"])
+        成 = sum(1 for c in self.cfg["课程"] if self.统计[c["课程号"]]["状态"] == "已选上")
+        跳过 = sum(1 for c in self.cfg["课程"] if self.统计[c["课程号"]]["状态"] == "跳过")
+        用时 = int(time.time() - self.起始时刻)
+        print()
+        print("=" * 78)
+        print(" 抢课结果汇总")
+        print("=" * 78)
+        print(f" {'课程号':<14}{'课序号':<8}{'实验班':<8}{'状态':<10}{'尝试':<6}最后提示")
+        print("-" * 78)
+        for c in self.cfg["课程"]:
+            s = self.统计[c["课程号"]]
+            提示 = (s["提示"] or "").replace("\n", " ")[:34]
+            print(f" {c['课程号']:<14}{c['课序号']:<8}"
+                  f"{(c['实验班课序号'] or '-'):<8}{s['状态']:<10}{s['尝试']:<6}{提示}")
+        print("-" * 78)
+        print(f" 共 {总} 门，已选上 {成} 门，未选上 {总 - 成} 门"
+              + (f"（其中 {跳过} 门因配置有误跳过）" if 跳过 else "")
+              + f"，用时 {用时 // 3600:02d}:{用时 % 3600 // 60:02d}:{用时 % 60:02d}")
+        限 = self.限速.上限
+        print(f" 提交 {self.限速.总提交} 次"
+              + (f"，其中限速等待 {self.限速.总等待:.0f} 秒" if self.限速.总等待 else "")
+              + (f"（上限 {限} 次/{int(self.限速.窗口)} 秒）" if 限 else "（未限速）"))
+        print("=" * 78)
+        return 成, 总
+
+    def 收尾(self, ctx, page, 检查=False):
+        成, 总 = self.汇总()
+        if 检查:
+            print("\n检查完毕。去掉 --检查 参数即可正式开抢。")
+        elif 成 < 总:
+            print("\n还有没抢到的：可以改配置后再跑，或换个时间点重试。")
+        else:
+            print("\n全部搞定，记得回平台核对一下「已选课程」。")
+        print("浏览器保持打开（方便你查看/手工操作）。按 Ctrl+C 结束脚本。")
+        打印声明(收尾=True)
+        try:
+            while True:
+                try:
+                    page.wait_for_timeout(1000)
+                except Exception:
+                    if page.is_closed():
+                        break
+        except KeyboardInterrupt:
+            print("\n已结束脚本，浏览器关闭。")
+            try:
+                ctx.close()
+            except Exception:
+                pass
+
+
+# ------------------------------------------------------------------ 入口
+def 探活循环(cfg, 间隔秒=120):
+    """每隔一段时间探一次：站点通不通、账号还被不被拒。不提交任何选课。"""
+    有账号 = bool(cfg.get("账号") and cfg.get("密码"))
+    日志(f"探活开始：每 {间隔秒} 秒一次，Ctrl+C 停止。")
+    if not 有账号:
+        日志("（config 里没填账号密码，只能测站点是否可达；填上才能判断账号是否解封）", "! ")
+
+    with sync_playwright() as p:
+        while True:
+            # 1) 站点层
+            try:
+                r = requests.post(接口 + "/now", json={}, timeout=10,
+                                  headers={"User-Agent": UA})
+                d = r.json().get("data") or {}
+                日志(f"站点：正常，在线 {d.get('onlineCount')} 人")
+            except Exception as e:
+                日志(f"站点：访问失败（{type(e).__name__}）", "! ")
+
+            # 2) 账号层（有账号才测）
+            if 有账号:
+                ctx = None
+                try:
+                    ctx = p.chromium.launch(channel="chrome", headless=True)
+                    page = ctx.new_page()
+                    page.goto(cfg.get("入口") or 入口,
+                              wait_until="domcontentloaded", timeout=45000)
+                    page.wait_for_timeout(1500)
+                    bot = 抢课(cfg)
+                    bot.page = page
+                    if bot.页面状态().get("loggedIn"):
+                        日志("账号已恢复（当前页面已是登录后的选课页）✔", "★ ")
+                    elif bot.自动登录():
+                        日志("自动登录成功 → 账号已解封 ✔", "★ ")
+                        日志("可以 Ctrl+C 结束探活，然后 python xk.py 开抢。")
+                    else:
+                        日志("登录仍失败 → 账号可能还在限制期，等下一轮", "! ")
+                except Exception as e:
+                    日志(f"探活异常：{e}", "! ")
+                finally:
+                    if ctx:
+                        try:
+                            ctx.close()
+                        except Exception:
+                            pass
+
+            日志(f"下一轮在 {间隔秒} 秒后…")
+            time.sleep(间隔秒)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="选课平台抢课脚本")
+    ap.add_argument("--配置", default=配置文件名, help="配置文件路径，默认 config.json")
+    ap.add_argument("--检查", action="store_true", help="只校验配置（课程号/课序号/实验班），不提交选课")
+    ap.add_argument("--探活", action="store_true", help="只探测站点/账号是否恢复，不提交选课")
+    ap.add_argument("--探活间隔", type=float, default=120, help="探活间隔秒，默认 120")
+    ap.add_argument("--模式", choices=["单曲循环", "列表循环"], help="覆盖配置里的模式")
+    ap.add_argument("--间隔", type=float, help="覆盖轮询间隔秒")
+    args = ap.parse_args()
+
+    启用终端颜色()
+    打印声明()
+
+    try:
+        cfg = 载入配置(args.配置)
+    except SystemExit:
+        打印声明(收尾=True)
+        raise
+    if args.模式:
+        cfg["模式"] = args.模式
+    if args.间隔:
+        cfg["轮询间隔秒"] = max(0.0, args.间隔)
+
+    日志(f"读入配置 {os.path.abspath(args.配置)}：{len(cfg['课程'])} 门课")
+
+    if args.探活:
+        try:
+            探活循环(cfg, max(30.0, args.探活间隔))
+        except KeyboardInterrupt:
+            print("\n探活结束。")
+        finally:
+            打印声明(收尾=True)
+        return
+
+    bot = 抢课(cfg, 检查模式=args.检查)
+    try:
+        bot.跑起来()
+    except SystemExit:
+        打印声明(收尾=True)
+        raise
+    except KeyboardInterrupt:
+        print("\n用户中断。")
+        try:
+            bot.汇总()
+        except Exception:
+            pass
+        打印声明(收尾=True)
+
+
+if __name__ == "__main__":
+    main()
