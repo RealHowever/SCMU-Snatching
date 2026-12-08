@@ -297,6 +297,58 @@ with sync_playwright() as p:
     断言(ok1 and ok2, "两次查询都成功", f"{r1} / {r2}")
     断言(耗时18 < 5, "没有 12 秒超时空等", f"{耗时18:.1f}s")
 
+    # ---------------------------------------------------------- 场景 22
+    print("\n[场景22] 重登后弹公告遮罩 -> 立刻清掉，不拖慢查询")
+    page.goto(MOCK + "?overlay=1", wait_until="load")
+    page.wait_for_timeout(700)          # 等遮罩真的弹出来
+    遮罩初 = page.evaluate("() => document.getElementById('vmodal').style.display")
+    cfg22 = 新配置(课程=[
+        {"课程号": "000000000005", "课序号": "01", "实验班课序号": "01", "名称": "示例课程E"},
+    ])
+    bot22 = xk.抢课(cfg22)
+    bot22.page = page
+    t0 = time.time()
+    ok22, 原因22 = bot22.抢一次(cfg22["课程"][0])
+    用时22 = time.time() - t0
+    遮罩后 = page.evaluate("() => document.getElementById('vmodal').style.display")
+    print(f"   遮罩 前={遮罩初} 后={遮罩后} 结果={ok22} 用时={用时22:.1f}s 原因={原因22}")
+    断言(遮罩初 == "block", "遮罩确实是弹出来的", 遮罩初)
+    断言(遮罩后 == "none", "遮罩已被关掉", 遮罩后)
+    断言(ok22 is True, "清障后照常走完选课", str(原因22))
+    断言(用时22 < 4, "没被遮罩拖成超时", f"{用时22:.1f}s")
+
+    # ---------------------------------------------------------- 场景 23
+    print("\n[场景23] 遮罩反复出现 + 查询失效 -> 重载后自动清障，不会卡死在登录")
+    page.goto(MOCK + "?overlay=1&deadquery=1", wait_until="load")
+    page.wait_for_timeout(700)
+    cfg23 = 新配置(课程=[
+        {"课程号": "000000000005", "课序号": "01", "实验班课序号": "01", "名称": "示例课程E"},
+    ])
+    bot23 = xk.抢课(cfg23)
+    bot23.page = page
+    ok23, 原因23 = bot23.抢一次(cfg23["课程"][0])
+    page.wait_for_timeout(600)          # 重载后遮罩会再弹一次
+    遮罩23 = page.evaluate("() => document.getElementById('vmodal').style.display")
+    print(f"   结果={ok23} 重载后遮罩={遮罩23} 原因={原因23[:40]}")
+    断言(ok23 is False and "已重载页面" in 原因23, "失败后整页重载", str(原因23))
+    断言(遮罩23 in ("none", ""), "重载后的遮罩也被清掉了", str(遮罩23))
+
+    # ---------------------------------------------------------- 场景 24
+    print("\n[场景24] 课序号写错 -> 不重载页面，直接列出该课实际的课序号")
+    page.goto(MOCK, wait_until="load")
+    cfg24 = 新配置(lab=None, 课程=[
+        {"课程号": "000000000006", "课序号": "09", "实验班课序号": None, "名称": "示例课程F"},
+    ])
+    bot24 = xk.抢课(cfg24)
+    bot24.page = page
+    导航24 = []
+    page.on("framenavigated", lambda f: 导航24.append(f.url))
+    ok24, 原因24 = bot24.抢一次(cfg24["课程"][0])
+    page.wait_for_timeout(300)
+    print(f"   结果={ok24} 原因={原因24[:70]} 导航={len(导航24)}")
+    断言(ok24 is False and "该课现有课序号" in 原因24, "给出了可用的课序号", str(原因24))
+    断言(len(导航24) == 0, "没有整页重载（配置问题不该重载）", f"{len(导航24)} 次")
+
     # ---------------------------------------------------------- 场景 19
     print("\n[场景19] 查询彻底失效 -> 整页重载后再来（不退出、不跳过）")
     page.goto(MOCK + "?deadquery=1", wait_until="load")

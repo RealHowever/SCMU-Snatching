@@ -19,6 +19,8 @@
   .full { color:#f56c6c; }
   .room { color:#409eff; }
   .mask { position:fixed; inset:0; background:rgba(0,0,0,.35); display:none; }
+.v-modal { position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:10; }
+#notice { z-index: 20; }
   .el-dialog { position:fixed; top:8%; left:18%; width:64%; max-height:78%; overflow:auto;
                background:#fff; border-radius:8px; padding:16px; box-shadow:0 8px 30px rgba(0,0,0,.2);
                display:none; }
@@ -40,6 +42,18 @@
   <input id="kw" placeholder="课程号/课程名/上课教师">
   <button class="btn" id="q">查询</button>
   <button class="btn gray" id="reset">重置</button>
+</div>
+
+<!-- 站点公告遮罩（?overlay=1 时弹出）：模拟重登后反复出现的遮挡层 -->
+<div id="vmodal" class="v-modal" style="display:none"></div>
+<div id="notice" class="el-dialog" style="display:none; left:25%; top:18%; width:50%">
+  <div class="el-dialog__title">选课公告</div>
+  <div class="el-dialog__body" style="font-size:13px;color:#606266">
+    请先阅读选课须知再开始选课。
+  </div>
+  <div class="el-dialog__footer">
+    <button class="btn" id="noticeOk">关闭</button>
+  </div>
 </div>
 
 <div id="list"></div>
@@ -116,6 +130,7 @@ const ALL_FULL = location.search.includes("allfull");
 const GUIDE = location.search.includes("guide");
 const SLOW_QUERY = location.search.includes("slowquery");
 const DEAD_QUERY = location.search.includes("deadquery");
+const OVERLAY = location.search.includes("overlay");
 const sp = (t) => (SPACED ? t.split("").join(" ") : t);
 let dlgCourse = null, dlgRow = null, dlgKind = null;
 
@@ -304,6 +319,18 @@ if (GUIDE) {
   };
   $("skipGuide").addEventListener("click", hideGuide);
   $("nextGuide").addEventListener("click", () => { /* 假装翻页 */ });
+}
+
+// ?overlay=1：模拟「每次进页面都弹公告遮罩」（重登后最容易复现的那种）
+if (OVERLAY) {
+  setTimeout(() => {
+    $("vmodal").style.display = "block";
+    $("notice").style.display = "block";
+  }, 300);
+  $("noticeOk").addEventListener("click", () => {
+    $("vmodal").style.display = "none";
+    $("notice").style.display = "none";
+  });
 }
 </script>
 </body>

@@ -494,6 +494,23 @@ JS_轮询状态 = r"""
 }
 """
 
+# 列出当前筛选结果里所有教学班的课序号（用于「配置写错」时给出提示）
+JS_列出教学班 = r"""
+() => {
+  const norm = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, ' ').trim();
+  const out = [];
+  for (const tr of Array.from(document.querySelectorAll('tr'))) {
+    const cells = Array.from(tr.querySelectorAll('td'));
+    if (cells.length < 2) continue;
+    const m = norm(cells[0]).match(/^(?:分组\s*)?(\d{1,3})\s*[-－]/);
+    if (!m) continue;
+    const 名 = norm(tr).match(/分组\s*\d{1,3}\s*[-－]\s*([^ ]{1,12})/);
+    out.push({seq: m[1], 教师: 名 ? 名[1] : ''});
+  }
+  return out;
+}
+"""
+
 # 单独读「这一行的单选到底选上没有」——必须等 Vue 重渲染后再读，
 # 不能在 .click() 的同一个 tick 里读（那时 DOM 还是旧值）
 JS_读取选中 = r"""
@@ -630,8 +647,10 @@ JS_关遮挡 = r"""
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const s = getComputedStyle(el);
-    return s.visibility !== 'hidden' && s.display !== 'none' && s.opacity !== '0';
+    return s.visibility !== 'hidden' && s.display !== 'none';
   };
+  // 只认「弹层身上」的关闭按钮，不再全页扫 div/span —— 大表格里那样扫太慢
+  const 关闭词 = ['关闭', '取消', '我知道了', '跳过', '确定', '好的', '知道了'];
   let closed = 0;
 
   // 0) Intro.js 新手引导：.introjs-overlay 会拦截所有点击，必须优先干掉
@@ -649,8 +668,34 @@ JS_关遮挡 = r"""
     document.body.classList.remove('introjs-showElement');
   }
 
-  // 1) 引导层：优先点「跳过」
-  const skips = Array.from(document.querySelectorAll('button, .el-button, span, a, div'))
+  // 1) 弹层容器（dialog / message-box / drawer / 自定义遮罩）
+  const 容器选择器 = '.el-dialog__wrapper, .el-message-box__wrapper, .el-drawer__wrapper,'
+    + ' .el-dialog, .el-message-box, .el-drawer, [role="dialog"]';
+  for (const w of Array.from(document.querySelectorAll(容器选择器))) {
+    if (!vis(w)) continue;
+    const t = tight(w);
+    if (!t) continue;
+    // 选课弹窗（标题带 [课程号]-序号 或 有教材选择）绝对不能动
+    if (/\[[^\]]+\]-\d+|是否订购教材/.test(t)) continue;
+
+    // 优先点关闭类按钮；没有再点右上角 X
+    let 点了 = false;
+    for (const b of Array.from(w.querySelectorAll('button, .el-button, a'))) {
+      if (!vis(b)) continue;
+      if (!关闭词.includes(tight(b))) continue;
+      b.click();
+      点了 = true;
+      break;
+    }
+    if (!点了) {
+      const x = w.querySelector('.el-dialog__headerbtn, .el-message-box__headerbtn, .el-drawer__close-btn');
+      if (x && vis(x)) { x.click(); 点了 = true; }
+    }
+    if (点了) closed++;
+  }
+
+  // 2) 兜底：还剩下的「跳过」（有的引导层不在 dialog 容器里）
+  const skips = Array.from(document.querySelectorAll('button, .el-button, a'))
     .filter(vis).filter(b => tight(b) === '跳过');
   if (skips.length) {
     skips.sort((x, y) => {
@@ -661,18 +706,33 @@ JS_关遮挡 = r"""
     closed++;
   }
 
-  // 2) 公告 / 操作手册 / 轮次说明 弹窗
-  const dlgs = Array.from(document.querySelectorAll('.el-dialog, .el-dialog__wrapper, [role="dialog"], .el-drawer'))
-    .filter(vis);
-  for (const d of dlgs) {
-    const t = tight(d);
-    if (!/公告|操作手册|通知|说明|如何切换轮次|选课提示/.test(t)) continue;
-    const btns = Array.from(d.querySelectorAll('button, .el-button, span, a'))
-      .filter(vis)
-      .filter(b => ['关闭', '取消', '我知道了', '跳过', '确定'].includes(tight(b)));
-    if (btns.length) { btns[0].click(); closed++; }
+  // 3) 关掉残留的遮罩（有些层只留了一个 .v-modal 挡着，按钮已经没了）
+  if (closed > 0) {
+    document.querySelectorAll('.v-modal').forEach(n => {
+      if (vis(n)) n.remove();
+    });
   }
   return closed;
+}
+"""
+
+# 便宜地判断「当前屏幕上有没有遮挡层」，用来决定是否要花时间清障
+JS_有遮挡 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  if (document.querySelector('.introjs-overlay, .introjs-helperLayer')) return true;
+  const 选择器 = '.el-dialog__wrapper, .el-message-box__wrapper, .el-drawer__wrapper, .v-modal';
+  for (const w of Array.from(document.querySelectorAll(选择器))) {
+    if (!vis(w)) continue;
+    const t = ((w.innerText || w.textContent) || '').replace(/\s+/g, '');
+    if (/\[[^\]]+\]-\d+|是否订购教材/.test(t)) continue;   // 选课弹窗不算遮挡
+    return true;
+  }
+  return false;
 }
 """
 
@@ -1118,6 +1178,8 @@ class 抢课:
                 if 提示过:
                     日志("检测到已跳转，进入选课页。", "✔ ")
                 日志(f"当前页面：{st.get('url')}")
+                if self.有遮挡():
+                    self.清障()
                 return True
             if not 轮次提示过:
                 try:
@@ -1144,10 +1206,11 @@ class 抢课:
         except Exception as e:
             日志(f"  重载页面失败：{e}", "!")
             return False
-        self.page.wait_for_timeout(400)
+        self.page.wait_for_timeout(300)
         try:
             if self.页面状态().get("loggedIn"):
-                self.关公告()
+                # 重载后站点又会弹公告/引导，必须立刻清掉，别让它挡住后面的点击
+                self.清障()
                 self.切标签()
         except Exception:
             pass
@@ -1169,6 +1232,8 @@ class 抢课:
         try:
             st = self.页面状态()
             if st.get("loggedIn") and not st.get("hasLoginForm"):
+                if self.有遮挡():
+                    self.清障()
                 return True
         except Exception:
             pass
@@ -1187,6 +1252,8 @@ class 抢课:
                 st = self.页面状态()
                 if st.get("loggedIn") and not st.get("hasLoginForm"):
                     日志(f"重新登录成功（第 {次} 次检查）。", "✔ ")
+                    if self.有遮挡():
+                        self.清障()
                     return True
                 if not st.get("hasLoginForm"):
                     # 被踢到错误页/白屏/维护页，重新打开入口
@@ -1204,6 +1271,8 @@ class 抢课:
             ok, 类型, 消息 = self.登录一次()
             if ok:
                 日志(f"重新登录成功（第 {次} 次尝试，{消息}）。", "✔ ")
+                # 刚进选课页最容易弹公告/引导，立刻清掉
+                self.清障()
                 return True
             if 类型 == "nologin":
                 日志("没有可用的验证码识别，转人工登录。", "! ")
@@ -1221,15 +1290,37 @@ class 抢课:
         日志("自动重登超时，转人工登录。", "! ")
         return self.等到登录页跳转(max(60, float(self.cfg.get("重新登录等待秒", 1800))))
 
-    def 关公告(self):
-        """关掉新手引导、公告、操作手册这类遮挡层。"""
+    def 有遮挡(self):
         try:
-            n = self.page.evaluate(JS_关遮挡)
-            if n:
-                日志(f"关掉了 {n} 个遮挡弹层（引导/公告）。")
-                self.page.wait_for_timeout(250)
+            return bool(self.page.evaluate(JS_有遮挡))
         except Exception:
-            pass
+            return False
+
+    def 清障(self, 次=2, 间隔=200, 静默=False):
+        """快速关掉公告 / 引导 / 提示遮罩（选课弹窗绝不动）。
+
+        登录成功、整页重载后立刻调用，别等到点不到搜索框再补救——
+        那要多花几秒，期间站点还会继续弹新的遮罩。
+        """
+        总 = 0
+        for i in range(max(1, 次)):
+            try:
+                n = self.page.evaluate(JS_关遮挡) or 0
+            except Exception:
+                n = 0
+            总 += n
+            if n:
+                self.page.wait_for_timeout(间隔)
+            elif i == 0:
+                # 弹层可能是异步冒出来的，给它一个很短的出现窗口
+                self.page.wait_for_timeout(120)
+        if 总 and not 静默:
+            日志(f"  关掉 {总} 个遮挡弹层。", "» ")
+        return 总
+
+    def 关公告(self):
+        """兼容旧调用：清一次遮挡层。"""
+        return self.清障(次=2)
 
     def 切标签(self):
         标签 = (self.cfg.get("标签") or "").strip()
@@ -1269,7 +1360,7 @@ class 抢课:
                 return
             self.page.wait_for_timeout(100)
 
-    def 查询课程(self, 课程号, 每轮秒=1.2, 最多点=3, 最多试=1):
+    def 查询课程(self, 课程号, 每轮秒=1.8, 最多点=3, 最多试=1):
         """填课程号 -> 点查询 -> 等列表出现这门课。
 
         两个真实坑：
@@ -1291,9 +1382,12 @@ class 抢课:
         零条 = False
         for 次 in range(1, 最多试 + 1):
             self.等列表空闲()
+            # 点之前先确认没有遮罩，别等点击超时再补救（那要 4 秒，还容易被判异常）
+            if self.有遮挡():
+                self.清障()
             try:
-                box.click(timeout=4000)   # 超时短一点：被遮罩挡住时能快速落到兜底
-                box.fill(课程号, timeout=4000)
+                box.click(timeout=1500)
+                box.fill(课程号, timeout=1500)
                 实际 = (box.input_value() or "").strip()
                 if 实际 != 课程号:
                     box.fill("")
@@ -1303,8 +1397,8 @@ class 抢课:
                     return False, f"搜索框写入失败（框里是 {实际!r}）"
             except Exception as e:
                 if "intercepts pointer events" in str(e) or "Timeout" in str(e):
-                    self.关公告()
-                    self.page.wait_for_timeout(200)
+                    self.清障()
+                    self.page.wait_for_timeout(100)
                     box = self.搜索框()
                     if box is None:
                         return False, f"填写搜索框失败：{e}"
@@ -1317,40 +1411,42 @@ class 抢课:
                     "() => { const e = document.activeElement; if (e && e.blur) e.blur(); }")
             except Exception:
                 pass
-            self.page.wait_for_timeout(150)
+            self.page.wait_for_timeout(120)
 
-            for 点 in range(1, 最多点 + 1):
-                r = self.page.evaluate(JS_点查询, {"text": "查询"})
-                if r.get("state") != "clicked":
-                    诊断 = (f"（候选 {r.get('diag')}，iframe {r.get('iframes')} 个）"
-                            if r.get("diag") else "")
-                    self.导出调试("找不到查询按钮")
-                    return False, f"找不到「查询」按钮{诊断}"
+            # 点一下 -> 密集看结果；300ms 没反应就补点（按钮偶尔会吞点击）。
+            # 正常 0.3~0.6 秒出结果，最坏 3 秒。
+            点了 = 0
+            上次点 = 0.0
+            t0 = time.time()
+            while time.time() - t0 < 3.0:
+                if 点了 < 最多点 and (点了 == 0 or time.time() - 上次点 > 0.3):
+                    r = self.page.evaluate(JS_点查询, {"text": "查询"})
+                    if r.get("state") != "clicked":
+                        诊断 = (f"（候选 {r.get('diag')}，iframe {r.get('iframes')} 个）"
+                                if r.get("diag") else "")
+                        self.导出调试("找不到查询按钮")
+                        return False, f"找不到「查询」按钮{诊断}"
+                    点了 += 1
+                    上次点 = time.time()
 
-                t0 = time.time()
-                while time.time() - t0 < 每轮秒:
-                    self.page.wait_for_timeout(120)
+                self.page.wait_for_timeout(60)
+                try:
+                    st = self.page.evaluate(JS_列表状态) or {}
+                except Exception:
+                    st = {}
+                条 = st.get("total")
+                # 默认列表有十几门课，光「页面里有这个课程号」是假象；
+                # 必须等列表真的被筛选到只剩少数几条，才算查询生效
+                if 条 is not None and 条 <= 5:
                     try:
-                        st = self.page.evaluate(JS_列表状态) or {}
+                        if self.page.evaluate(JS_有课程文本, {"courseNo": 课程号}):
+                            self.page.wait_for_timeout(40)
+                            return True, ""
                     except Exception:
-                        st = {}
-                    条 = st.get("total")
-                    # 默认列表有十几门课，光「页面里有这个课程号」是假象；
-                    # 必须等列表真的被筛选到只剩少数几条，才算查询生效
-                    if 条 is not None and 条 <= 5:
-                        try:
-                            if self.page.evaluate(JS_有课程文本, {"courseNo": 课程号}):
-                                self.page.wait_for_timeout(100)
-                                return True, ""
-                        except Exception:
-                            pass
-                    if 条 == 0 and time.time() - t0 > 0.8:
-                        零条 = True
-                        break
-                if 零条:
+                        pass
+                if 条 == 0 and time.time() - t0 > 0.6:
+                    零条 = True
                     break
-            if 零条:
-                break
             if 零条:
                 break
 
@@ -1539,8 +1635,17 @@ class 抢课:
         if probe.get("state") == "already":
             return True, "此前已选上（行内是『退选』）"
         if probe.get("state") != "found":
-            self.回到入口()
-            return False, f"列表里找不到课序号 {课序号}（{probe.get('state')}，已重载页面）"
+            # 这是配置问题（课序号写错 / 这门课不在当前标签），重载页面也没用，
+            # 但把「实际有哪些课序号」打出来，方便直接改配置
+            可选 = ""
+            try:
+                行们 = self.page.evaluate(JS_列出教学班) or []
+                if 行们:
+                    可选 = "；该课现有课序号：" + "、".join(
+                        f"{r['seq']}({r['教师']})" if r.get("教师") else r["seq"] for r in 行们[:6])
+            except Exception:
+                pass
+            return False, f"列表里找不到课序号 {课序号}（{probe.get('state')}）{可选}"
 
         # 模式2：教学班已经满员 -> 明显选不上，连弹窗都不用开，也不提交
         if int(self.cfg.get("提交模式") or 1) == 2 and probe.get("hasRoom") is False:
@@ -1774,14 +1879,15 @@ class 抢课:
                     self.page.wait_for_timeout(250)
                 else:
                     统计["连续失败"] += 1
-                    # 只有「这门课不在当前标签/课程号错」才算配置问题；
-                    # 其它失败不跳过，交给下一轮（必要时整页重载）
-                    if "共 0 条" in 原因:
+                    # 「共 0 条」和「课序号对不上」都是配置问题；其它失败不跳过，
+                    # 交给下一轮（必要时整页重载）
+                    配置问题 = ("共 0 条" in 原因) or ("找不到课序号" in 原因)
+                    if 配置问题:
                         统计["查不到次数"] = 统计.get("查不到次数", 0) + 1
                         if 统计["查不到次数"] >= 6:
                             统计["状态"] = "跳过"
                             日志(f"  ! [{c['课程号']}/{c['课序号']}] 连续 {统计['查不到次数']} 次"
-                                 f"都查不到，判定为配置有误，跳过这门课。", "! ")
+                                 f"都定位不到，判定为配置有误，跳过这门课。", "! ")
                         else:
                             日志(f"  ✘ [{c['课程号']}/{c['课序号']}] 未成功（{耗时:.1f}s）：{原因}")
                     else:
