@@ -51,6 +51,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ------------------------------------------------------------------ 常量
+版本 = "1.3"
 入口 = "https://xk.scmu.edu.cn/xk/profile/xk/index.html"
 站点 = "https://xk.scmu.edu.cn"
 接口 = 站点 + "/xk/plugins/eaxsxk"
@@ -2049,6 +2050,7 @@ def main():
 
     启用终端颜色()
     打印声明()
+    日志(f"xk.py v{版本}")
 
     try:
         cfg = 载入配置(args.配置)

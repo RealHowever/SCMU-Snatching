@@ -1,5 +1,7 @@
 # 选课平台抢课脚本
 
+![version](https://img.shields.io/badge/version-1.3-018574)
+
 针对 `xk.scmu.edu.cn` 选课平台写的自动化脚本（**可能同样适用于同类 vxe-table / Element UI 的选课系统**）。
 
 登录支持**全自动**（账号密码 + 验证码 OCR），也支持手工登录。
