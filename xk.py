@@ -946,7 +946,7 @@ class 抢课:
         self.统计 = {}
         for c in cfg["课程"]:
             self.统计[c["课程号"]] = {"状态": "待抢", "尝试": 0, "提示": "",
-                                      "开始": None, "连续失败": 0}
+                                      "开始": None, "连续失败": 0, "查不到次数": 0}
         self._已导出 = set()
         self.起始时刻 = time.time()
         self.限速 = 限速器(cfg.get("每分钟提交次数") or 0, cfg.get("限速窗口秒") or 60)
@@ -1011,85 +1011,93 @@ class 抢课:
         except Exception:
             return False
 
-    def 自动登录(self):
-        """用配置里的账号密码自动登录；验证码用 ddddocr 识别，错了换一张重试。"""
+    def 登录一次(self):
+        """尝试一次登录（填表 -> 识别验证码 -> 提交 -> 读结果）。
+
+        返回 (是否成功, 类型, 消息)，类型含义：
+          ok      登录成功
+          captcha 验证码不对 / 没填进去（可立刻重试）
+          temp    页面没就绪、站点维护、无响应（等一下重试）
+          fatal   账号密码或权限被拒（重试没用，别把账号试锁）
+          nologin 没配账号密码 / 没有 OCR
+        """
         账号 = str(self.cfg.get("账号") or "").strip()
         密码 = str(self.cfg.get("密码") or "")
         if not 账号 or not 密码:
-            return False
+            return False, "nologin", "未配置账号密码"
         ocr = 取OCR()
         if ocr is None:
-            return False
+            return False, "nologin", "没有可用的验证码识别"
 
+        try:
+            self.page.fill('input[placeholder*="用户名"]', 账号)
+            self.page.fill('input[placeholder*="密码"]', 密码)
+        except Exception:
+            return False, "temp", "登录表单还没出来"
+
+        src, 图 = self.读验证码图()
+        if 图 is None:
+            return False, "temp", "读不到验证码图片"
+        码 = ocr.classification(图)
+        if len(码) != 4:
+            self.刷新验证码(src)
+            return False, "captcha", f"识别成 {码!r}（长度不对）"
+        if not self.填验证码(码):
+            self.刷新验证码(src)
+            return False, "captcha", "验证码填不进去"
+        if not self.验证码还在(码):
+            self.page.fill('input[placeholder*="验证码"]', 码)
+            self.page.wait_for_timeout(100)
+            if not self.验证码还在(码):
+                self.刷新验证码(src)
+                return False, "captcha", "验证码填不稳"
+
+        self.page.evaluate(JS_点查询, {"text": "登录"})
+
+        消息 = ""
+        t0 = time.time()
+        while time.time() - t0 < 8:
+            try:
+                if self.页面状态().get("loggedIn"):
+                    return True, "ok", f"验证码 {码}"
+                消息 = (self.page.evaluate(JS_登录消息) or {}).get("msg") or 消息
+            except Exception:
+                pass
+            if 消息:
+                break
+            self.page.wait_for_timeout(120)
+
+        if not 消息:
+            return False, "temp", "点登录后没反应"
+        if "验证码" in 消息 or "动态码" in 消息:
+            self.刷新验证码(src)
+            return False, "captcha", 消息
+        if "维护" in 消息 or "稍后" in 消息 or "繁忙" in 消息 or "关闭" in 消息:
+            return False, "temp", 消息
+        return False, "fatal", 消息
+
+    def 自动登录(self):
+        """单次调用能做完的自动登录（内部最多试「验证码重试次数」次）。
+
+        用于启动时和探活；掉线后的持续重试走 确保登录()。
+        """
         次数 = max(1, int(self.cfg.get("验证码重试次数") or 5))
-        日志(f"自动登录：账号 {账号}，验证码最多试 {次数} 次。")
+        日志(f"自动登录：账号 {str(self.cfg.get('账号') or '').strip()}，验证码最多试 {次数} 次。")
         for 次 in range(1, 次数 + 1):
             try:
                 if self.页面状态().get("loggedIn"):
                     return True
-                self.page.fill('input[placeholder*="用户名"]', 账号)
-                self.page.fill('input[placeholder*="密码"]', 密码)
-            except Exception as e:
-                日志(f"  填账号密码失败：{e}", "! ")
+            except Exception:
+                pass
+            ok, 类型, 消息 = self.登录一次()
+            if ok:
+                日志(f"自动登录成功（{消息}）。", "✔ ")
+                return True
+            if 类型 in ("fatal", "nologin"):
+                if 类型 == "fatal":
+                    日志(f"自动登录被拒：{消息}", "! ")
                 return False
-
-            src, 图 = self.读验证码图()
-            if 图 is None:
-                日志("  读不到验证码图片", "! ")
-                return False
-            码 = ocr.classification(图)
-            if len(码) != 4:
-                日志(f"  第 {次} 次识别成 {码!r}（长度不对），换一张。", "» ")
-                self.刷新验证码(src)
-                continue
-            if not self.填验证码(码):
-                日志(f"  第 {次} 次验证码没填进去，换一张重试。", "» ")
-                self.刷新验证码(src)
-                continue
-
-            # 点之前再确认一次：值还在才点，否则重填
-            if not self.验证码还在(码):
-                self.page.fill('input[placeholder*="验证码"]', 码)
-                self.page.wait_for_timeout(100)
-                if not self.验证码还在(码):
-                    日志(f"  第 {次} 次验证码填不稳，换一张重试。", "» ")
-                    self.刷新验证码(src)
-                    continue
-
-            self.page.evaluate(JS_点查询, {"text": "登录"})
-
-            消息 = ""
-            t0 = time.time()
-            while time.time() - t0 < 8:
-                try:
-                    if self.页面状态().get("loggedIn"):
-                        日志(f"自动登录成功（验证码 {码}）。", "✔ ")
-                        return True
-                    消息 = (self.page.evaluate(JS_登录消息) or {}).get("msg") or 消息
-                except Exception:
-                    pass
-                if 消息:
-                    break
-                self.page.wait_for_timeout(120)
-
-            if not 消息:
-                日志(f"  第 {次} 次点登录后没反应，重试。", "» ")
-                self.刷新验证码(src)
-                continue
-            if "验证码" in 消息 or "动态码" in 消息:
-                日志(f"  第 {次} 次验证码被判错（{消息}），换一张重试。", "» ")
-                self.刷新验证码(src)
-                continue
-
-            # 账号/密码/名单类错误：重试没有意义，也别把账号试到锁定
-            if "维护" in 消息:
-                日志("站点回「系统维护中」——这通常就是限流/临时封，等 5~30 分钟再试，"
-                     "期间别再频繁请求。", "!")
-            else:
-                日志(f"自动登录失败：{消息}", "! ")
-            return False
-
-        日志("自动登录多次未成功，转人工登录。", "! ")
+            日志(f"  第 {次} 次未成功（{消息}），重试。", "» ")
         return False
 
     # -------------------------------------------------- 基础页面能力
@@ -1128,14 +1136,90 @@ class 抢课:
             self.page.wait_for_timeout(500)
         return False
 
-    def 确保登录(self):
-        """掉登录时停下来等用户重新登录。"""
-        st = self.页面状态()
-        if st.get("loggedIn") and not st.get("hasLoginForm"):
-            return True
-        日志("检测到登录态失效（页面回到登录页或跳转到统一认证）。", "! ")
-        日志("请在浏览器窗口里重新登录，脚本会自动继续…", "! ")
-        return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
+    def 回到入口(self):
+        """整页重载回选课入口：用于查询卡死 / 页面状态乱掉时的兜底。"""
+        try:
+            self.page.goto(self.cfg.get("入口") or 入口,
+                           wait_until="domcontentloaded", timeout=30000)
+        except Exception as e:
+            日志(f"  重载页面失败：{e}", "!")
+            return False
+        self.page.wait_for_timeout(400)
+        try:
+            if self.页面状态().get("loggedIn"):
+                self.关公告()
+                self.切标签()
+        except Exception:
+            pass
+        return True
+
+    def 确保登录(self, 秒=None):
+        """确保处于登录态。
+
+        掉登录时（站点偶尔关闭 / 被踢回登录页）：
+          - 配了账号密码 -> 每 1.5 秒试一次，一直试到「重新登录等待秒」用完
+          - 没配账号密码 -> 等人工登录
+        账号密码被拒（fatal）才停手，避免把账号试锁。
+        """
+        账号 = str(self.cfg.get("账号") or "").strip()
+        密码 = str(self.cfg.get("密码") or "")
+        有账号 = (bool(账号 and 密码) and bool(self.cfg.get("自动登录", True))
+                 and 取OCR() is not None)
+
+        try:
+            st = self.页面状态()
+            if st.get("loggedIn") and not st.get("hasLoginForm"):
+                return True
+        except Exception:
+            pass
+
+        if not 有账号:
+            日志("检测到登录态失效，请在浏览器窗口里手工登录…", "! ")
+            return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
+
+        截止 = time.time() + float(秒 or self.cfg.get("重新登录等待秒", 1800))
+        日志("检测到登录态失效，开始自动重登（约每 1.5 秒一次）。", "! ")
+        次 = 0
+        上次消息 = None
+        while time.time() < 截止:
+            次 += 1
+            try:
+                st = self.页面状态()
+                if st.get("loggedIn") and not st.get("hasLoginForm"):
+                    日志(f"重新登录成功（第 {次} 次检查）。", "✔ ")
+                    return True
+                if not st.get("hasLoginForm"):
+                    # 被踢到错误页/白屏/维护页，重新打开入口
+                    self.page.goto(self.cfg.get("入口") or 入口,
+                                   wait_until="domcontentloaded", timeout=30000)
+                    self.page.wait_for_timeout(300)
+            except Exception:
+                try:
+                    self.page.goto(self.cfg.get("入口") or 入口,
+                                   wait_until="domcontentloaded", timeout=30000)
+                    self.page.wait_for_timeout(300)
+                except Exception:
+                    pass
+
+            ok, 类型, 消息 = self.登录一次()
+            if ok:
+                日志(f"重新登录成功（第 {次} 次尝试，{消息}）。", "✔ ")
+                return True
+            if 类型 == "nologin":
+                日志("没有可用的验证码识别，转人工登录。", "! ")
+                return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
+            if 类型 == "fatal":
+                日志(f"登录被拒：{消息}，转人工登录。", "! ")
+                return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
+
+            # 站点长时间关闭时会重试很多次，日志只在变化或每 8 次时打一行，避免刷屏
+            if 消息 != 上次消息 or 次 % 8 == 0:
+                日志(f"  第 {次} 次未成功（{类型}: {消息}），1.5 秒后再试", "» ")
+            上次消息 = 消息
+            time.sleep(1.5)
+
+        日志("自动重登超时，转人工登录。", "! ")
+        return self.等到登录页跳转(max(60, float(self.cfg.get("重新登录等待秒", 1800))))
 
     def 关公告(self):
         """关掉新手引导、公告、操作手册这类遮挡层。"""
@@ -1185,7 +1269,7 @@ class 抢课:
                 return
             self.page.wait_for_timeout(100)
 
-    def 查询课程(self, 课程号, 每轮秒=1.5, 最多点=3, 最多试=2):
+    def 查询课程(self, 课程号, 每轮秒=1.2, 最多点=3, 最多试=1):
         """填课程号 -> 点查询 -> 等列表出现这门课。
 
         两个真实坑：
@@ -1444,13 +1528,19 @@ class 抢课:
         self.标记旧提示()
         ok, 原因 = self.查询课程(课程号)
         if not ok:
-            return False, 原因
+            if "共 0 条" in 原因:
+                return False, 原因          # 配置问题（课程号/标签），重载也没用
+            # 点击被吞 / 列表不刷新 / 页面卡住：整页重来，下一轮重新开始
+            日志(f"  查询没出结果（{原因}），整页重载后重来。", "! ")
+            self.回到入口()
+            return False, f"{原因}（已重载页面）"
 
         probe = self.定位教学班(课序号)
         if probe.get("state") == "already":
             return True, "此前已选上（行内是『退选』）"
         if probe.get("state") != "found":
-            return False, f"列表里找不到课序号 {课序号}（{probe.get('state')}）"
+            self.回到入口()
+            return False, f"列表里找不到课序号 {课序号}（{probe.get('state')}，已重载页面）"
 
         # 模式2：教学班已经满员 -> 明显选不上，连弹窗都不用开，也不提交
         if int(self.cfg.get("提交模式") or 1) == 2 and probe.get("hasRoom") is False:
@@ -1615,20 +1705,9 @@ class 抢课:
             self.page = page
             page.goto(cfg.get("入口") or 入口, wait_until="domcontentloaded", timeout=60000)
 
-            # 先试自动登录（配置了账号密码才试），不行再转人工
-            已登录 = False
-            if cfg.get("自动登录") and cfg.get("账号") and cfg.get("密码"):
-                try:
-                    已登录 = self.自动登录()
-                except Exception as e:
-                    日志(f"自动登录出错（转人工）：{e}", "! ")
-                    已登录 = False
-                if not 已登录:
-                    日志("自动登录没成功，请在浏览器窗口里手工登录。", "! ")
-
-            if not 已登录:
-                if not self.等到登录页跳转(cfg.get("重新登录等待秒", 1800)):
-                    raise SystemExit("等登录跳转超时，退出。")
+            # 登录：配了账号密码就自动登（掉线会每 1.5 秒重试直到等不起），否则等人工
+            if not self.确保登录():
+                raise SystemExit("等登录跳转超时，退出。")
 
             日志("已进入选课页，开始工作。")
             self.page.wait_for_timeout(300)
@@ -1695,14 +1774,27 @@ class 抢课:
                     self.page.wait_for_timeout(250)
                 else:
                     统计["连续失败"] += 1
-                    # 查不到课 = 配置写错（课程号错/不在这个标签），别拿整个时段空转
-                    查不到 = ("共 0 条" in 原因) or ("都没出现" in 原因)
-                    if 查不到 and 统计["连续失败"] >= 6:
-                        统计["状态"] = "跳过"
-                        日志(f"  ! [{c['课程号']}/{c['课序号']}] 连续 {统计['连续失败']} 次"
-                             f"都查不到，判定为配置有误，跳过这门课。", "! ")
+                    # 只有「这门课不在当前标签/课程号错」才算配置问题；
+                    # 其它失败不跳过，交给下一轮（必要时整页重载）
+                    if "共 0 条" in 原因:
+                        统计["查不到次数"] = 统计.get("查不到次数", 0) + 1
+                        if 统计["查不到次数"] >= 6:
+                            统计["状态"] = "跳过"
+                            日志(f"  ! [{c['课程号']}/{c['课序号']}] 连续 {统计['查不到次数']} 次"
+                                 f"都查不到，判定为配置有误，跳过这门课。", "! ")
+                        else:
+                            日志(f"  ✘ [{c['课程号']}/{c['课序号']}] 未成功（{耗时:.1f}s）：{原因}")
                     else:
                         日志(f"  ✘ [{c['课程号']}/{c['课序号']}] 未成功（{耗时:.1f}s）：{原因}")
+
+                # 单门耗时过长 = 页面卡住了，整页重载再继续
+                if 耗时 > 12:
+                    日志(f"  本轮耗时 {耗时:.1f}s，疑似页面卡住，整页重载。", "! ")
+                    try:
+                        self.回到入口()
+                    except Exception:
+                        pass
+
                 self.page.wait_for_timeout(int(间隔 * 1000) if 间隔 > 0 else 0)
 
             self.page.wait_for_timeout(int(间隔 * 1000) if 间隔 > 0 else 0)

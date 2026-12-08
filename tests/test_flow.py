@@ -297,6 +297,69 @@ with sync_playwright() as p:
     断言(ok1 and ok2, "两次查询都成功", f"{r1} / {r2}")
     断言(耗时18 < 5, "没有 12 秒超时空等", f"{耗时18:.1f}s")
 
+    # ---------------------------------------------------------- 场景 19
+    print("\n[场景19] 查询彻底失效 -> 整页重载后再来（不退出、不跳过）")
+    page.goto(MOCK + "?deadquery=1", wait_until="load")
+    cfg19 = 新配置(lab="05", 允许替换=True, 课程=[
+        {"课程号": "000000000001", "课序号": "01", "实验班课序号": "05", "名称": "示例课程A"},
+    ])
+    bot19 = xk.抢课(cfg19)
+    bot19.page = page
+    跳转数 = []
+    page.on("framenavigated", lambda f: 跳转数.append(f.url))
+    ok19, 原因19 = bot19.抢一次(cfg19["课程"][0])
+    page.wait_for_timeout(500)
+    print(f"   结果={ok19} 原因={原因19} 导航次数={len(跳转数)}")
+    断言(ok19 is False and "已重载页面" in 原因19, "失败原因标注已重载", str(原因19))
+    断言(len(跳转数) >= 1, "确实重新打开了页面", f"{len(跳转数)} 次导航")
+
+    # ---------------------------------------------------------- 场景 20
+    print("\n[场景20] 掉登录后按 1.5 秒节奏自动重登，成功即返回")
+    page.goto(MOCK, wait_until="load")
+    cfg20 = 新配置(课程=[
+        {"课程号": "000000000001", "课序号": "01", "实验班课序号": None, "名称": "示例课程A"},
+    ])
+    cfg20["账号"] = "demo"
+    cfg20["密码"] = "demo"
+    bot20 = xk.抢课(cfg20)
+    bot20.page = page
+    bot20.页面状态 = lambda: {"loggedIn": False, "hasLoginForm": True, "url": "mock"}
+    时刻 = []
+
+    def 假登录():
+        时刻.append(time.time())
+        if len(时刻) < 3:
+            return False, "captcha", "验证码不对"
+        return True, "ok", "验证码 ok"
+
+    bot20.登录一次 = 假登录
+    t0 = time.time()
+    ok20 = bot20.确保登录(秒=20)
+    实际 = time.time() - t0
+    print(f"   结果={ok20} 尝试={len(时刻)} 用时={实际:.1f}s")
+    断言(ok20 is True and len(时刻) == 3, "第 3 次重登成功", f"{len(时刻)} 次")
+    断言(实际 >= 2.8, "两次失败各等了约 1.5 秒", f"{实际:.1f}s")
+
+    # ---------------------------------------------------------- 场景 21
+    print("\n[场景21] 账号被拒（fatal）-> 立即转人工，不反复试锁")
+    bot21 = xk.抢课(cfg20)
+    bot21.page = page
+    bot21.页面状态 = lambda: {"loggedIn": False, "hasLoginForm": True, "url": "mock"}
+    次数 = []
+
+    def 拒登录():
+        次数.append(1)
+        return False, "fatal", "用户名或密码错误"
+
+    bot21.登录一次 = 拒登录
+    bot21.等到登录页跳转 = lambda *a, **k: False
+    t0 = time.time()
+    ok21 = bot21.确保登录(秒=30)
+    耗时21 = time.time() - t0
+    print(f"   结果={ok21} 尝试={len(次数)} 用时={耗时21:.1f}s")
+    断言(ok21 is False and len(次数) == 1, "只试 1 次就停手", f"{len(次数)} 次")
+    断言(耗时21 < 3, "没有空转重试", f"{耗时21:.1f}s")
+
     # ---------------------------------------------------------- 场景 12
     print("\n[场景12] 限速器：任意窗口内超过 N 次就等")
     lim = xk.限速器(2, 窗口秒=1.0)

@@ -115,6 +115,7 @@ const SLOW_LAB = location.search.includes("slowlab");
 const ALL_FULL = location.search.includes("allfull");
 const GUIDE = location.search.includes("guide");
 const SLOW_QUERY = location.search.includes("slowquery");
+const DEAD_QUERY = location.search.includes("deadquery");
 const sp = (t) => (SPACED ? t.split("").join(" ") : t);
 let dlgCourse = null, dlgRow = null, dlgKind = null;
 
@@ -245,6 +246,8 @@ function submit(cno, seq, labSeq) {
 let queryBusy = false;
 
 function doQuery() {
+  // ?deadquery=1：模拟「点了查询完全没反应」，用来验证脚本会整页重载
+  if (DEAD_QUERY) return;
   // ?slowquery=1：模拟真实站点——查询要 900ms 才回来，期间再点「查询」会被吞掉
   if (SLOW_QUERY && queryBusy) return;
   keyword = $("kw").value;
