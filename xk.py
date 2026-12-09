@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """
 选课平台抢课脚本（Playwright + Python）
 ================================================
@@ -41,8 +41,8 @@ except ModuleNotFoundError:
     print(" 安装依赖：")
     print(f'   "{sys.executable}" -m pip install -r requirements.txt')
     print()
-    print(" 如果你机器上有多个 Python，注意用「装了依赖的那个」来运行，")
-    print(" 例如 Windows 上直接敲 python xk.py 即可。")
+    print(" 多个 Python 时，用已安装依赖的解释器运行。")
+    print(" 例如：python xk.py")
     print("=" * 72)
     sys.exit(1)
 
@@ -954,7 +954,7 @@ def 载入配置(路径):
         with open(路径, "w", encoding="utf-8") as f:
             json.dump(模板, f, ensure_ascii=False, indent=2)
         日志(f"没有找到 {路径}，已生成配置模板：{os.path.abspath(路径)}")
-        日志("请先填好『账号』『密码』和『课程』再运行（说明见 README.md）。")
+        日志("配置为空，填写后重新运行。")
         sys.exit(0)
 
     with open(路径, "r", encoding="utf-8-sig") as f:
@@ -1003,9 +1003,9 @@ def 取OCR():
     try:
         import ddddocr  # noqa: F401
         _OCR["obj"] = ddddocr.DdddOcr(show_ad=False)
-        日志("验证码识别引擎（ddddocr）已就绪。")
+        日志("ddddocr 已加载")
     except Exception as e:
-        日志(f"没有可用的验证码识别库（{e}），自动登录关闭，改为人工输入。", "! ")
+        日志(f"ddddocr 不可用（{e}），自动登录关闭", "! ")
         _OCR["obj"] = None
     return _OCR["obj"]
 
@@ -1033,7 +1033,7 @@ def 关闭浏览器密码弹窗():
             json.dump(data, f, ensure_ascii=False)
         return True
     except Exception as e:
-        日志(f"关闭浏览器密码保存气泡失败（不影响抢课）：{e}", "! ")
+        日志(f"写入浏览器偏好失败：{e}", "! ")
         return False
 
 
@@ -1226,7 +1226,7 @@ class 抢课:
         用于启动时和探活；掉线后的持续重试走 确保登录()。
         """
         次数 = max(1, int(self.cfg.get("验证码重试次数") or 5))
-        日志(f"自动登录：账号 {str(self.cfg.get('账号') or '').strip()}，验证码最多试 {次数} 次。")
+        日志(f"自动登录 {str(self.cfg.get('账号') or '').strip()}，验证码重试 {次数}")
         for 次 in range(1, 次数 + 1):
             try:
                 if self.页面状态().get("loggedIn"):
@@ -1235,13 +1235,13 @@ class 抢课:
                 pass
             ok, 类型, 消息 = self.登录一次()
             if ok:
-                日志(f"自动登录成功（{消息}）。", "✔ ")
+                日志(f"登录成功 {消息}", "✔ ")
                 return True
             if 类型 in ("fatal", "nologin"):
                 if 类型 == "fatal":
-                    日志(f"自动登录被拒：{消息}", "! ")
+                    日志(f"登录被拒：{消息}", "! ")
                 return False
-            日志(f"  第 {次} 次未成功（{消息}），重试。", "» ")
+            日志(f"  重试 {次}/{次数}：{消息}", "» ")
         return False
 
     # -------------------------------------------------- 基础页面能力
@@ -1260,7 +1260,7 @@ class 抢课:
                 continue
             if st.get("loggedIn"):
                 if 提示过:
-                    日志("检测到已跳转，进入选课页。", "✔ ")
+                    日志("已进入选课页", "✔ ")
                 日志(f"当前页面：{st.get('url')}")
                 if self.有遮挡():
                     self.清障()
@@ -1274,10 +1274,10 @@ class 抢课:
                 except Exception:
                     有轮次框 = False
                 if 有轮次框:
-                    日志("弹出「选择轮次」窗口，请手动选一个轮次，选完脚本自动继续。")
+                    日志("检测到轮次选择窗口，等待手工选择")
                     轮次提示过 = True
             if not 提示过:
-                日志("请在浏览器里完成登录（账号 / 密码 / 验证码），脚本只等跳转，不碰输入框。")
+                日志("等待手工登录")
                 提示过 = True
             self.page.wait_for_timeout(500)
         return False
@@ -1288,7 +1288,7 @@ class 抢课:
             self.page.goto(self.cfg.get("入口") or 入口,
                            wait_until="domcontentloaded", timeout=30000)
         except Exception as e:
-            日志(f"  重载页面失败：{e}", "!")
+            日志(f"  重载失败：{e}", "! ")
             return False
         self.page.wait_for_timeout(300)
         try:
@@ -1323,11 +1323,11 @@ class 抢课:
             pass
 
         if not 有账号:
-            日志("检测到登录态失效，请在浏览器窗口里手工登录…", "! ")
+            日志("登录态失效，等待手工登录", "! ")
             return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
 
         截止 = time.time() + float(秒 or self.cfg.get("重新登录等待秒", 1800))
-        日志("检测到登录态失效，开始自动重登（约每 1.5 秒一次）。", "! ")
+        日志("登录态失效，自动重登（间隔 1.5s）", "! ")
         次 = 0
         上次消息 = None
         while time.time() < 截止:
@@ -1335,7 +1335,7 @@ class 抢课:
             try:
                 st = self.页面状态()
                 if st.get("loggedIn") and not st.get("hasLoginForm"):
-                    日志(f"重新登录成功（第 {次} 次检查）。", "✔ ")
+                    日志("重登成功", "✔ ")
                     if self.有遮挡():
                         self.清障()
                     return True
@@ -1354,24 +1354,24 @@ class 抢课:
 
             ok, 类型, 消息 = self.登录一次()
             if ok:
-                日志(f"重新登录成功（第 {次} 次尝试，{消息}）。", "✔ ")
+                日志(f"重登成功（第 {次} 次，{消息}）", "✔ ")
                 # 刚进选课页最容易弹公告/引导，立刻清掉
                 self.清障()
                 return True
             if 类型 == "nologin":
-                日志("没有可用的验证码识别，转人工登录。", "! ")
+                日志("无验证码识别，转人工", "! ")
                 return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
             if 类型 == "fatal":
-                日志(f"登录被拒：{消息}，转人工登录。", "! ")
+                日志(f"登录被拒：{消息}", "! ")
                 return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
 
             # 站点长时间关闭时会重试很多次，日志只在变化或每 8 次时打一行，避免刷屏
             if 消息 != 上次消息 or 次 % 8 == 0:
-                日志(f"  第 {次} 次未成功（{类型}: {消息}），1.5 秒后再试", "» ")
+                日志(f"  重试 {次}（{类型}）{消息}", "» ")
             上次消息 = 消息
             time.sleep(1.5)
 
-        日志("自动重登超时，转人工登录。", "! ")
+        日志("重登超时，转人工", "! ")
         return self.等到登录页跳转(max(60, float(self.cfg.get("重新登录等待秒", 1800))))
 
     def 有遮挡(self):
@@ -1399,7 +1399,7 @@ class 抢课:
                 # 弹层可能是异步冒出来的，给它一个很短的出现窗口
                 self.page.wait_for_timeout(120)
         if 总 and not 静默:
-            日志(f"  关掉 {总} 个遮挡弹层。", "» ")
+            日志(f"  关闭遮挡层 {总}", "» ")
         return 总
 
     def 关公告(self):
@@ -1416,7 +1416,7 @@ class 抢课:
         try:
             r = self.page.evaluate(JS_切标签, {"name": 标签})
             if r.get("state") == "clicked":
-                日志(f"已切到「{标签}」标签。")
+                日志(f"切换标签：{标签}")
                 self.page.wait_for_timeout(600)
         except Exception:
             pass
@@ -1567,10 +1567,10 @@ class 抢课:
                 f.write(self.page.content())
             png路径 = os.path.join(调试目录, f"{安全名}.png")
             self.page.screenshot(path=png路径, full_page=False)
-            日志(f"  已导出页面结构：{os.path.abspath(html路径)}", "» ")
-            日志(f"  已导出截图：{os.path.abspath(png路径)}", "» ")
+            日志(f"  页面结构：{os.path.abspath(html路径)}", "» ")
+            日志(f"  截图：{os.path.abspath(png路径)}", "» ")
         except Exception as e:
-            日志(f"  导出调试现场失败：{e}", "! ")
+            日志(f"  导出失败：{e}", "! ")
 
     def 弹窗实验班(self, 最多秒=4.0):
         """返回 (实验班行, 有表头)。
@@ -1618,14 +1618,14 @@ class 抢课:
 
         if not 行:
             if 有表头:
-                日志("  实验班表迟迟没出数据，按规则先直接点「确定」提交。", "! ")
+                日志("  实验班表无数据，直接提交", "! ")
                 self.导出弹窗("实验班表未加载")
                 return 点确定("（实验班表未加载，未选实验班直接提交）")
-            日志("  弹窗里没有实验班表（该课无实验），直接点「确定」。", "» ")
+            日志("  无实验班表，直接提交", "» ")
             return 点确定()
 
         if not 配置实验班:
-            日志("  配置没写实验班，自动挑一个。", "! ")
+            日志("  未配置实验班，自动选择", "! ")
 
         pick = {}
         for _ in range(12):
@@ -1643,7 +1643,7 @@ class 抢课:
         st = pick.get("state")
         if st != "picked":
             # 选不上也照样提交，不空转
-            日志(f"  实验班没选上（{st}），仍点「确定」提交。", "! ")
+            日志(f"  实验班未选中（{st}），仍提交", "! ")
             self.导出弹窗(st)
             return 点确定(f"（实验班未选中：{st}，已直接提交）")
 
@@ -1653,9 +1653,9 @@ class 抢课:
                 self.page.evaluate(JS_点弹窗按钮, {"text": "取消"})
                 self.page.wait_for_timeout(120)
                 return False, "实验班全部满员（模式2：不提交，等放位）"
-            日志(f"  所有实验班都满员，仍按预设 {pick.get('seq')} 提交。", "» ")
+            日志(f"  实验班全满，按预设 {pick.get('seq')} 提交", "» ")
         elif pick.get("replaced"):
-            日志(f"  预设实验班满了，改选有空位的 {pick.get('seq')}。", "» ")
+            日志(f"  预设满员，改选 {pick.get('seq')}", "» ")
 
         # 点完等 Vue 重渲染，再单独读一次选中态（同一 tick 里读到的是旧值）
         self.page.wait_for_timeout(150)
@@ -1665,8 +1665,8 @@ class 抢课:
                                {"labSeq": pick.get("seq"), "allowReplace": False})
             self.page.wait_for_timeout(150)
             chk = self.page.evaluate(JS_读取选中, {"seq": pick.get("seq")})
-        日志(f"  已勾选实验班 {pick.get('seq')}。" if chk.get("checked")
-             else "  警告：单选看起来没选上，仍提交一次。",
+        日志(f"  已选实验班 {pick.get('seq')}" if chk.get("checked")
+             else "  单选未选中，仍提交",
              "» " if chk.get("checked") else "! ")
 
         return 点确定()
@@ -1724,7 +1724,7 @@ class 抢课:
         try:
             if self.page.evaluate(JS_弹窗).get("state") == "open":
                 if self.page.evaluate(JS_关残留弹窗):
-                    日志("  关掉了上一轮残留的选课弹窗。", "» ")
+                    日志("  关闭残留选课弹窗", "» ")
                     self.page.wait_for_timeout(200)
         except Exception:
             pass
@@ -1735,7 +1735,7 @@ class 抢课:
             if "共 0 条" in 原因:
                 return False, 原因          # 配置问题（课程号/标签），重载也没用
             # 点击被吞 / 列表不刷新 / 页面卡住：整页重来，下一轮重新开始
-            日志(f"  查询没出结果（{原因}），整页重载后重来。", "! ")
+            日志(f"  查询无结果（{原因}），重载页面", "! ")
             self.回到入口()
             return False, f"{原因}（已重载页面）"
 
@@ -1784,7 +1784,7 @@ class 抢课:
                 self.page.wait_for_timeout(150)
                 新 = self.同步开始时间()
                 if 新:
-                    日志(f"  已按页面倒计时把开始时间校准为 {新:%H:%M:%S}，先回去等。", "!")
+                    日志(f"  开始时间校准为 {新:%H:%M:%S}", "! ")
                 return False, "不在轮次开放时间（已关掉提示并按页面倒计时校准开始时间）"
 
             本轮结果 = self.轮询状态(课序号)
@@ -1807,7 +1807,7 @@ class 抢课:
                 self.page.wait_for_timeout(120)
                 新 = self.同步开始时间()
                 if 新:
-                    日志(f"  已按页面倒计时把开始时间校准为 {新:%H:%M:%S}，先回去等。", "!")
+                    日志(f"  开始时间校准为 {新:%H:%M:%S}", "! ")
             except Exception:
                 pass
             return False, "不在轮次开放时间（已关掉提示并按页面倒计时校准开始时间）"
@@ -1916,20 +1916,16 @@ class 抢课:
         模式 = cfg["模式"]
         间隔 = cfg["轮询间隔秒"]
         日志("=" * 64)
-        日志(f"模式：{模式}    轮次间隔：{间隔} 秒    实验班可替换：{cfg.get('实验班可替换')}")
+        日志(f"模式 {模式}  轮次间隔 {间隔}s  实验班可替换 {cfg.get('实验班可替换')}")
         限 = cfg.get("每分钟提交次数") or 0
-        日志(f"限速：{'不限制' if 限 <= 0 else f'每 {int(cfg.get('限速窗口秒') or 60)} 秒最多提交 {限} 次'}")
+        日志(f"限速 {'off' if 限 <= 0 else f'{限}/{int(cfg.get('限速窗口秒') or 60)}s'}")
         提交模式 = int(cfg.get("提交模式") or 1)
-        日志("提交模式：{}".format(
-            "1（无论满不满都提交）" if 提交模式 == 1
-            else "2（教学班或实验班满了就不提交，省请求避风控）"))
-        日志(f"结束时间：{结束 or '不限制'}")
-        日志(f"开始时间：{cfg.get('开始时间') or '立即开始'}")
+        日志(f"提交模式 {提交模式}（{'满员也提交' if 提交模式 == 1 else '满员跳过'}）")
+        日志(f"开始 {cfg.get('开始时间') or '立即'}  结束 {结束 or '不限'}")
         if len(课程表) == 1:
-            日志(f"单课程模式：每轮之间额外等 {cfg.get('单课程查询间隔秒')} 秒，让页面稳定")
+            日志(f"单课程间隔 {cfg.get('单课程查询间隔秒')}s")
         for c in 课程表:
-            日志(f"  目标：课程号 {c['课程号']}  课序号 {c['课序号']}"
-                 f"  实验班 {c['实验班课序号'] or '无'}")
+            日志(f"  {c['课程号']}/{c['课序号']}  实验班 {c['实验班课序号'] or '-'}")
         日志("=" * 64)
 
         with sync_playwright() as p:
@@ -1963,7 +1959,7 @@ class 抢课:
             if not self.确保登录():
                 raise SystemExit("等登录跳转超时，退出。")
 
-            日志("已进入选课页，开始工作。")
+            日志("进入轮询")
             self.page.wait_for_timeout(300)
             self.关公告()
             self.切标签()
@@ -1981,7 +1977,7 @@ class 抢课:
 
     def 跑检查(self, 课程表):
         日志("-" * 64)
-        日志("检查模式：只验证课程号/课序号/实验班课序号，不提交选课。")
+        日志("检查模式：只校验，不提交")
         for c in 课程表:
             日志(f"检查 {c['课程号']} / {c['课序号']} …")
             try:
@@ -2012,10 +2008,10 @@ class 抢课:
         if not 静默 and 配置:
             差 = abs((推算 - 配置).total_seconds())
             if 差 > 15:
-                日志(f"开始时间设置可能不准：配置是 {配置}，页面显示还剩 "
-                     f"{int(st.get('secs') or 0)} 秒（约 {推算:%H:%M:%S}），按页面校准。", "!")
+                日志(f"开始时间偏差：配置 {配置:%H:%M:%S}，页面倒计时 "
+                     f"{int(st.get('secs') or 0)}s（约 {推算:%H:%M:%S}），按页面校准", "! ")
         elif not 静默:
-            日志(f"配置里没写开始时间，按页面倒计时校准为 {推算:%H:%M:%S}。", "! ")
+            日志(f"未配置开始时间，按页面校准为 {推算:%H:%M:%S}", "! ")
         self.cfg["开始时间"] = 推算
         return 推算
 
@@ -2045,7 +2041,7 @@ class 抢课:
             self.关公告()
             return True
         except Exception as e:
-            日志(f"  刷新页面状态失败（忽略）：{e}", "» ")
+            日志(f"  刷新失败：{e}", "» ")
             return False
 
     def 等开始时间(self, 开始):
@@ -2060,8 +2056,8 @@ class 抢课:
         剩余 = (开始 - datetime.now()).total_seconds()
         if 剩余 <= 0:
             return
-        日志(f"选课还没开始（约 {开始:%H:%M:%S}），先挂机等待；期间不发选课请求，"
-             f"每 25 秒刷新一次页面校准时间。", "⏳ ")
+        日志(f"等待开放（{开始:%H:%M:%S}），期间不提交，"
+             f"每 {int(self.cfg.get('等待刷新间隔秒') or 25)}s 刷新", "⏳ ")
 
         刷新间隔 = float(self.cfg.get("等待刷新间隔秒") or 25)
         上次报 = -1
@@ -2085,10 +2081,10 @@ class 抢课:
             新 = self.同步开始时间(静默=True)
             # 只在「页面时间和当前预期差得比较多」时才改，避免页面倒计时没刷新导致越等越久
             if 新 and abs((新 - 开始).total_seconds()) > 120:
-                日志(f"  页面倒计时变化较大，开始时间改为 {新:%H:%M:%S}。", "! ")
+                日志(f"  倒计时变化，开始时间改为 {新:%H:%M:%S}", "! ")
                 开始 = 新
                 self.cfg["开始时间"] = 新
-        日志("到点了，开始抢。", "★ ")
+        日志("开放时间到，开始轮询")
 
     def 跑轮询(self, 课程表, 模式, 间隔, 结束):
         轮次 = 0
@@ -2096,12 +2092,12 @@ class 抢课:
         单课程 = len(课程表) == 1
         while True:
             if 结束 and datetime.now() >= 结束:
-                日志(f"到达结束时间 {结束}，停止轮询。", "■ ")
+                日志(f"到达结束时间 {结束}，停止", "■ ")
                 break
             未完成 = [c for c in 课程表
                     if self.统计[c["课程号"]]["状态"] not in ("已选上", "跳过")]
             if not 未完成:
-                日志("没有待抢的课程了，收工。", "★ ")
+                日志("无待抢课程，结束", "★ ")
                 break
 
             轮次 += 1
@@ -2136,7 +2132,7 @@ class 抢课:
                     # 交给下一轮（必要时整页重载）
                     配置问题 = ("共 0 条" in 原因) or ("找不到课序号" in 原因)
                     if "不在轮次开放" in 原因:
-                        日志(f"  ⏳ [{c['课程号']}/{c['课序号']}] 还没到开放时间，回到等待状态。")
+                        日志(f"  [{c['课程号']}/{c['课序号']}] 未开放，回到等待")
                         等待开放 = True
                         break
                     if 配置问题:
@@ -2156,7 +2152,7 @@ class 抢课:
 
                 # 单门耗时过长 = 页面卡住了，整页重载再继续
                 if 耗时 > 12:
-                    日志(f"  本轮耗时 {耗时:.1f}s，疑似页面卡住，整页重载。", "! ")
+                    日志(f"  耗时 {耗时:.1f}s，重载页面", "! ")
                     try:
                         self.回到入口()
                     except Exception:
@@ -2184,8 +2180,8 @@ class 抢课:
             树路径 = os.path.join(调试目录, f"{名}.txt")
             with open(树路径, "w", encoding="utf-8") as f:
                 f.write(d.get("tree") or "")
-            日志(f"  弹窗结构已导出：{os.path.abspath(html路径)}", "» ")
-            日志(f"  弹窗结构树已导出：{os.path.abspath(树路径)}", "» ")
+            日志(f"  弹窗结构：{os.path.abspath(html路径)}", "» ")
+            日志(f"  弹窗结构树：{os.path.abspath(树路径)}", "» ")
         except Exception as e:
             日志(f"  导出弹窗结构失败：{e}", "! ")
 
@@ -2194,7 +2190,7 @@ class 抢课:
             os.makedirs(调试目录, exist_ok=True)
             路径 = os.path.join(调试目录, f"{名称}_{datetime.now().strftime('%H%M%S')}.png")
             self.page.screenshot(path=路径, full_page=False)
-            日志(f"  已截图：{os.path.abspath(路径)}")
+            日志(f"  截图：{os.path.abspath(路径)}")
         except Exception:
             pass
 
@@ -2206,7 +2202,7 @@ class 抢课:
         用时 = int(time.time() - self.起始时刻)
         print()
         print("=" * 78)
-        print(" 抢课结果汇总")
+        print(" 结果")
         print("=" * 78)
         print(f" {'课程号':<14}{'课序号':<8}{'实验班':<8}{'状态':<10}{'尝试':<6}最后提示")
         print("-" * 78)
@@ -2216,25 +2212,25 @@ class 抢课:
             print(f" {c['课程号']:<14}{c['课序号']:<8}"
                   f"{(c['实验班课序号'] or '-'):<8}{s['状态']:<10}{s['尝试']:<6}{提示}")
         print("-" * 78)
-        print(f" 共 {总} 门，已选上 {成} 门，未选上 {总 - 成} 门"
-              + (f"（其中 {跳过} 门因配置有误跳过）" if 跳过 else "")
-              + f"，用时 {用时 // 3600:02d}:{用时 % 3600 // 60:02d}:{用时 % 60:02d}")
+        print(f" 合计 {总} 门 / 完成 {成} / 未完成 {总 - 成}"
+              + (f" / 跳过 {跳过}" if 跳过 else "")
+              + f"  用时 {用时 // 3600:02d}:{用时 % 3600 // 60:02d}:{用时 % 60:02d}")
         限 = self.限速.上限
         print(f" 提交 {self.限速.总提交} 次"
-              + (f"，其中限速等待 {self.限速.总等待:.0f} 秒" if self.限速.总等待 else "")
-              + (f"（上限 {限} 次/{int(self.限速.窗口)} 秒）" if 限 else "（未限速）"))
+              + (f"  限速等待 {self.限速.总等待:.0f}s" if self.限速.总等待 else "")
+              + (f"  上限 {限}/{int(self.限速.窗口)}s" if 限 else "  未限速"))
         print("=" * 78)
         return 成, 总
 
     def 收尾(self, ctx, page, 检查=False):
         成, 总 = self.汇总()
         if 检查:
-            print("\n检查完毕。去掉 --检查 参数即可正式开抢。")
+            print("\n检查完成")
         elif 成 < 总:
-            print("\n还有没抢到的：可以改配置后再跑，或换个时间点重试。")
+            print(f"\n未完成 {总 - 成} 门")
         else:
-            print("\n全部搞定，记得回平台核对一下「已选课程」。")
-        print("浏览器保持打开（方便你查看/手工操作）。按 Ctrl+C 结束脚本。")
+            print("\n全部完成")
+        print("浏览器保持打开，Ctrl+C 结束")
         打印声明(收尾=True)
         try:
             while True:
@@ -2255,9 +2251,9 @@ class 抢课:
 def 探活循环(cfg, 间隔秒=120):
     """每隔一段时间探一次：站点通不通、账号还被不被拒。不提交任何选课。"""
     有账号 = bool(cfg.get("账号") and cfg.get("密码"))
-    日志(f"探活开始：每 {间隔秒} 秒一次，Ctrl+C 停止。")
+    日志(f"探活：间隔 {间隔秒}s，Ctrl+C 停止")
     if not 有账号:
-        日志("（config 里没填账号密码，只能测站点是否可达；填上才能判断账号是否解封）", "! ")
+        日志("未配置账号密码，仅检测站点可达性", "! ")
 
     with sync_playwright() as p:
         while True:
@@ -2282,12 +2278,12 @@ def 探活循环(cfg, 间隔秒=120):
                     bot = 抢课(cfg)
                     bot.page = page
                     if bot.页面状态().get("loggedIn"):
-                        日志("账号已恢复（当前页面已是登录后的选课页）✔", "★ ")
+                        日志("会话有效", "✔ ")
                     elif bot.自动登录():
-                        日志("自动登录成功 → 账号已解封 ✔", "★ ")
-                        日志("可以 Ctrl+C 结束探活，然后 python xk.py 开抢。")
+                        日志("登录成功", "✔ ")
+                        日志("探活完成，可结束")
                     else:
-                        日志("登录仍失败 → 账号可能还在限制期，等下一轮", "! ")
+                        日志("登录失败，下一轮重试", "! ")
                 except Exception as e:
                     日志(f"探活异常：{e}", "! ")
                 finally:
