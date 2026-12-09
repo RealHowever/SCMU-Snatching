@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """
 选课平台抢课脚本（Playwright + Python）
 ================================================
@@ -51,7 +51,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ------------------------------------------------------------------ 常量
-版本 = "1.5"
+版本 = "1.6"
 入口 = "https://xk.scmu.edu.cn/xk/profile/xk/index.html"
 站点 = "https://xk.scmu.edu.cn"
 接口 = 站点 + "/xk/plugins/eaxsxk"
@@ -948,6 +948,54 @@ def 解析结束时间(文本):
     return 解析时间点(文本, "结束时间")
 
 
+def 去注释(文本):
+    """去掉 JSONC 里的 // 与 /* */ 注释（字符串内的不处理）。"""
+    out = []
+    i, n = 0, len(文本)
+    in_str = False
+    quote = ""
+    while i < n:
+        ch = 文本[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(文本[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                in_str = False
+            i += 1
+            continue
+        if ch in "\"'":
+            in_str = True
+            quote = ch
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and 文本[i + 1] == "/":
+            while i < n and 文本[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and i + 1 < n and 文本[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (文本[i] == "*" and 文本[i + 1] == "/"):
+                i += 1
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def 读配置文本(路径):
+    with open(路径, "r", encoding="utf-8-sig") as f:
+        文本 = f.read()
+    try:
+        return json.loads(文本)
+    except json.JSONDecodeError:
+        return json.loads(去注释(文本))
+
+
 def 载入配置(路径):
     if not os.path.exists(路径):
         模板 = dict(默认配置)
@@ -957,8 +1005,10 @@ def 载入配置(路径):
         日志("配置为空，填写后重新运行。")
         sys.exit(0)
 
-    with open(路径, "r", encoding="utf-8-sig") as f:
-        cfg = json.load(f)
+    try:
+        cfg = 读配置文本(路径)
+    except json.JSONDecodeError as e:
+        raise SystemExit(f"{路径} 不是合法的 JSON：{e}")
 
     for k, v in 默认配置.items():
         cfg.setdefault(k, v)
@@ -976,7 +1026,7 @@ def 载入配置(路径):
             "名称": str(c.get("名称") or "").strip(),
         })
     if not 课程表:
-        raise SystemExit("配置里的『课程』是空的，至少填一门。")
+        raise SystemExit("配置里的『课程』是空的，至少填一门（写法见 config.example.json）。")
     cfg["课程"] = 课程表
     cfg["结束时间"] = 解析结束时间(cfg.get("结束时间"))
     cfg["开始时间"] = 解析时间点(cfg.get("开始时间"), "开始时间")

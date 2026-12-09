@@ -1,8 +1,5 @@
-# 登录态（含 cookie，绝对不能提交）
+# 登录态（含 cookie，不提交）
 browser-profile/
-
-# 个人配置（含账号密码），仓库里只留 config.example.json
-config.json
 
 # 运行产物
 抢课日志.txt
