@@ -44,6 +44,21 @@
   <button class="btn gray" id="reset">重置</button>
 </div>
 
+<!-- 未到轮次开放时间时的提示条（?closed=N） -->
+<div id="countdown" class="hint" style="display:none"></div>
+
+<!-- 「操作失败：当前时间不在轮次开放时间范围内」拦截框 -->
+<div id="errMask" class="mask" style="display:none"></div>
+<div id="errBox" class="el-dialog" style="display:none; left:26%; top:24%; width:48%">
+  <div class="el-dialog__title">操作失败</div>
+  <div class="el-dialog__body" style="font-size:13px;color:#606266">
+    失败原因:当前时间不在轮次开放时间范围内
+  </div>
+  <div class="el-dialog__footer">
+    <button class="btn" id="errOk">确定</button>
+  </div>
+</div>
+
 <!-- 站点公告遮罩（?overlay=1 时弹出）：模拟重登后反复出现的遮挡层 -->
 <div id="vmodal" class="v-modal" style="display:none"></div>
 <div id="notice" class="el-dialog" style="display:none; left:25%; top:18%; width:50%">
@@ -131,6 +146,9 @@ const GUIDE = location.search.includes("guide");
 const SLOW_QUERY = location.search.includes("slowquery");
 const DEAD_QUERY = location.search.includes("deadquery");
 const OVERLAY = location.search.includes("overlay");
+// ?closed=45：模拟「选课还没开放」，页面顶部有倒计时，点选择会弹「不在轮次开放时间」
+const CLOSED_RAW = new URLSearchParams(location.search).get("closed");
+const CLOSED = CLOSED_RAW === null ? null : parseInt(CLOSED_RAW, 10);
 const sp = (t) => (SPACED ? t.split("").join(" ") : t);
 let dlgCourse = null, dlgRow = null, dlgKind = null;
 
@@ -279,13 +297,18 @@ function doCancel() { closeDialog(); }
 function doOk() {
   const cno = dlgCourse, seq = dlgRow ? dlgRow.seq : null;
   const kind = dlgKind;
+  closeDialog();
+  // 未开放：真正的拦截发生在「确定」（提交）这一刻，和真实站点一致
+  if (CLOSED !== null) {
+    $("errMask").style.display = "block";
+    $("errBox").style.display = "block";
+    return;
+  }
   if (kind === "confirm") {          // 无实验班：确认框直接提交
-    closeDialog();
     submit(cno, seq, null);
     return;
   }
   const picked = document.querySelector('input[name="lab"]:checked');
-  closeDialog();
   if (!picked) { toast("请选择实验班", false); return; }
   submit(cno, seq, picked.value);
 }
@@ -330,6 +353,18 @@ if (OVERLAY) {
   $("noticeOk").addEventListener("click", () => {
     $("vmodal").style.display = "none";
     $("notice").style.display = "none";
+  });
+}
+
+// ?closed=N：页面顶部显示「距离选课开始还剩」倒计时
+if (CLOSED !== null) {
+  $("countdown").style.display = "block";
+  $("countdown").textContent =
+    `距离选课开始还剩 0 天 00 时 ${String(Math.floor(CLOSED / 60)).padStart(2, "0")} 分 `
+    + `${String(CLOSED % 60).padStart(2, "0")} 秒`;
+  $("errOk").addEventListener("click", () => {
+    $("errMask").style.display = "none";
+    $("errBox").style.display = "none";
   });
 }
 </script>

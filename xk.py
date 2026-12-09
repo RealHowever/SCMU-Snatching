@@ -29,7 +29,7 @@ import re
 import sys
 import time
 import traceback
-from datetime import datetime
+from datetime import datetime, timedelta
 
 try:
     from playwright.sync_api import sync_playwright
@@ -51,7 +51,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ------------------------------------------------------------------ 常量
-版本 = "1.4"
+版本 = "1.5"
 入口 = "https://xk.scmu.edu.cn/xk/profile/xk/index.html"
 站点 = "https://xk.scmu.edu.cn"
 接口 = 站点 + "/xk/plugins/eaxsxk"
@@ -494,6 +494,66 @@ JS_轮询状态 = r"""
     if (btns.some(e => norm(e) === '选择')) { rowState = 'select'; break; }
   }
   return {dialog: !!dlg, toast: fresh.join(' | ').slice(0, 200), row: rowState};
+}
+"""
+
+# 页面顶部的倒计时：距离选课开始 / 结束还剩 X天X时X分X秒
+JS_页面倒计时 = r"""
+() => {
+  const txt = (document.body.textContent || '').replace(/\s+/g, ' ');
+  const 解析 = (m) => {
+    if (!m) return null;
+    return parseInt(m[1], 10) * 86400 + parseInt(m[2], 10) * 3600
+         + parseInt(m[3], 10) * 60 + parseInt(m[4], 10);
+  };
+  let m = txt.match(/距离选课开始还剩\s*(\d+)\s*天\s*(\d+)\s*时\s*(\d+)\s*分\s*(\d+)\s*秒/);
+  if (m) return {kind: 'start', secs: 解析(m), text: m[0]};
+  m = txt.match(/距离选课结束还剩\s*(\d+)\s*天\s*(\d+)\s*时\s*(\d+)\s*分\s*(\d+)\s*秒/);
+  if (m) return {kind: 'end', secs: 解析(m), text: m[0]};
+  return {kind: 'none'};
+}
+"""
+
+# 「操作失败：当前时间不在轮次开放时间范围内」这种拦截框
+JS_错误框 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 10 && r.height > 10;
+  };
+  const txt = (el) => ((el.innerText || el.textContent) || '').replace(/\s+/g, ' ').trim();
+  for (const w of Array.from(document.querySelectorAll(
+      '.el-message-box, .el-dialog, .el-message-box__wrapper, [role="dialog"]'))) {
+    if (!vis(w)) continue;
+    const t = txt(w);
+    if (/不在轮次开放|轮次开放时间|操作失败/.test(t)) return {open: true, text: t.slice(0, 160)};
+  }
+  return {open: false};
+}
+"""
+
+JS_关错误框 = r"""
+() => {
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 2 && r.height > 2;
+  };
+  const tight = (el) => ((el && (el.innerText || el.textContent)) || '').replace(/\s+/g, '').trim();
+  for (const w of Array.from(document.querySelectorAll(
+      '.el-message-box, .el-dialog, .el-message-box__wrapper, [role="dialog"]'))) {
+    if (!vis(w)) continue;
+    const t = ((w.innerText || w.textContent) || '');
+    if (!/不在轮次开放|轮次开放时间|操作失败/.test(t)) continue;
+    for (const b of Array.from(w.querySelectorAll('button, .el-button, a'))) {
+      if (!vis(b)) continue;
+      if (['确定', '关闭', '我知道了', '好的'].includes(tight(b))) { b.click(); return true; }
+    }
+    const x = w.querySelector('.el-message-box__headerbtn, .el-dialog__headerbtn');
+    if (x && vis(x)) { x.click(); return true; }
+  }
+  return false;
 }
 """
 
@@ -1552,6 +1612,8 @@ class 抢课:
             btn = self.page.evaluate(JS_点弹窗按钮, {"text": "确定"})
             if btn.get("state") != "clicked":
                 return False, "弹窗里点不到「确定」"
+            # 提交瞬间可能被「不在轮次开放时间」拦住：交给后面的结果循环检测
+            # （那里每 120ms 看一次错误框），这里不多等，免得每次提交都拖半秒
             return True, 备注
 
         if not 行:
@@ -1709,8 +1771,22 @@ class 抢课:
         #   有实验班的课 -> 弹窗里是一张带「课序号」的实验班表
         #   没实验班的课 -> 弹窗只是个确认框（教材 + 确定）
         # 所以能不能选实验班，取决于弹窗里有没有实验班行，而不是弹不弹窗。
+        #
+        # 另外：开始时间设早了（还没到开放时间）时，点「选择」会弹
+        # 「操作失败：当前时间不在轮次开放时间范围内」——这不是选课弹窗，
+        # 要先关掉它、按页面倒计时校准开始时间，然后回去等，别在这死循环。
         t0 = time.time()
         while time.time() - t0 < 5:
+            框 = self.page.evaluate(JS_错误框) or {}
+            if 框.get("open"):
+                日志(f"  站点提示：{框.get('text', '')[:60]}", "!")
+                self.关错误框()
+                self.page.wait_for_timeout(150)
+                新 = self.同步开始时间()
+                if 新:
+                    日志(f"  已按页面倒计时把开始时间校准为 {新:%H:%M:%S}，先回去等。", "!")
+                return False, "不在轮次开放时间（已关掉提示并按页面倒计时校准开始时间）"
+
             本轮结果 = self.轮询状态(课序号)
             if 本轮结果.get("dialog"):
                 弹窗出现 = True
@@ -1724,9 +1800,23 @@ class 抢课:
             if not ok:
                 return False, 原因
 
+        def 处理未开放():
+            """兜底：提交后仍被「不在轮次开放时间」拦住时，关提示 + 校准 + 回报。"""
+            try:
+                self.关错误框()
+                self.page.wait_for_timeout(120)
+                新 = self.同步开始时间()
+                if 新:
+                    日志(f"  已按页面倒计时把开始时间校准为 {新:%H:%M:%S}，先回去等。", "!")
+            except Exception:
+                pass
+            return False, "不在轮次开放时间（已关掉提示并按页面倒计时校准开始时间）"
+
         # 等结果（沿用上一步已经读到的提示，避免重复等待）
         提示 = (本轮结果 or {}).get("toast") or ""
         if 提示:
+            if any(k in 提示 for k in ("轮次开放", "不在轮次")):
+                return 处理未开放()
             if any(k in 提示 for k in ("选择成功", "选课成功", "成功")):
                 return True, 提示
             if any(k in 提示 for k in ("满", "异常", "失败", "冲突", "上限", "已选",
@@ -1735,11 +1825,21 @@ class 抢课:
 
         t0 = time.time()
         while time.time() - t0 < 12:
+            try:
+                框 = self.page.evaluate(JS_错误框) or {}
+            except Exception:
+                框 = {}
+            if 框.get("open"):
+                日志(f"  站点提示：{框.get('text', '')[:70]}", "!")
+                return 处理未开放()
+
             r = self.轮询状态(课序号)
             if r.get("row") == "tui":
                 return True, "行内已变成『退选』"
             if r.get("toast"):
                 提示 = r["toast"]
+                if any(k in 提示 for k in ("轮次开放", "不在轮次")):
+                    return 处理未开放()
                 if any(k in 提示 for k in ("选择成功", "选课成功", "成功")):
                     return True, 提示
                 if any(k in 提示 for k in ("满", "异常", "失败", "冲突", "上限", "已选",
@@ -1892,14 +1992,78 @@ class 抢课:
             self.统计[c["课程号"]]["状态"] = 结论
         self.关公告()
 
+    def 页面倒计时(self):
+        try:
+            return self.page.evaluate(JS_页面倒计时) or {"kind": "none"}
+        except Exception:
+            return {"kind": "none"}
+
+    def 同步开始时间(self, 静默=False):
+        """按页面顶部倒计时校准开始时间，返回校准后的时间（页面没显示开始倒计时则 None）。
+
+        配置的开始时间常常是「大概估的」，比真实开放时间早一截；
+        页面那个「距离选课开始还剩 X 天 X 时 X 分 X 秒」才是权威。
+        """
+        st = self.页面倒计时()
+        if st.get("kind") != "start":
+            return None
+        推算 = datetime.now() + timedelta(seconds=int(st.get("secs") or 0))
+        配置 = self.cfg.get("开始时间")
+        if not 静默 and 配置:
+            差 = abs((推算 - 配置).total_seconds())
+            if 差 > 15:
+                日志(f"开始时间设置可能不准：配置是 {配置}，页面显示还剩 "
+                     f"{int(st.get('secs') or 0)} 秒（约 {推算:%H:%M:%S}），按页面校准。", "!")
+        elif not 静默:
+            日志(f"配置里没写开始时间，按页面倒计时校准为 {推算:%H:%M:%S}。", "! ")
+        self.cfg["开始时间"] = 推算
+        return 推算
+
+    def 关错误框(self):
+        try:
+            return bool(self.page.evaluate(JS_关错误框))
+        except Exception:
+            return False
+
+    def 刷新页面状态(self):
+        """等开放期间定时刷一次页面，让倒计时/页面时间和服务器保持一致。"""
+        try:
+            if self.有遮挡():
+                self.清障()
+        except Exception:
+            pass
+        try:
+            r = self.page.evaluate(JS_点查询, {"text": "查询"})
+            if r.get("state") == "clicked":
+                self.page.wait_for_timeout(250)
+                return True
+        except Exception:
+            pass
+        try:
+            self.page.reload(wait_until="domcontentloaded", timeout=30000)
+            self.page.wait_for_timeout(400)
+            self.关公告()
+            return True
+        except Exception as e:
+            日志(f"  刷新页面状态失败（忽略）：{e}", "» ")
+            return False
+
     def 等开始时间(self, 开始):
-        """没到选课开放时间就先挂机，避免提前发一堆选课请求触发风控。"""
+        """没到选课开放时间就先挂机；期间每 25 秒刷新一次页面并校准时间。"""
+        # 先按页面倒计时校准（配置错/没配都能纠正）
+        校准 = self.同步开始时间()
+        if 校准:
+            开始 = 校准
         if not 开始:
             return
+
         剩余 = (开始 - datetime.now()).total_seconds()
         if 剩余 <= 0:
             return
-        日志(f"选课还没开始（{开始}），先挂机等待，期间不发任何选课请求。", "⏳ ")
+        日志(f"选课还没开始（约 {开始:%H:%M:%S}），先挂机等待；期间不发选课请求，"
+             f"每 25 秒刷新一次页面校准时间。", "⏳ ")
+
+        刷新间隔 = float(self.cfg.get("等待刷新间隔秒") or 25)
         上次报 = -1
         while True:
             剩余 = (开始 - datetime.now()).total_seconds()
@@ -1909,7 +2073,21 @@ class 抢课:
             if 整分 != 上次报 and (剩余 % 60 < 1 or 上次报 < 0):
                 日志(f"  距开始还有 {int(剩余 // 60)} 分 {int(剩余 % 60)} 秒…")
                 上次报 = 整分
-            time.sleep(max(0.2, min(30.0, 剩余)))
+
+            睡 = min(刷新间隔, max(0.2, 剩余))
+            time.sleep(睡)
+
+            剩余 = (开始 - datetime.now()).total_seconds()
+            if 剩余 <= 0:
+                break
+            # 还没到：刷新一次页面状态，并按页面倒计时重新校准
+            self.刷新页面状态()
+            新 = self.同步开始时间(静默=True)
+            # 只在「页面时间和当前预期差得比较多」时才改，避免页面倒计时没刷新导致越等越久
+            if 新 and abs((新 - 开始).total_seconds()) > 120:
+                日志(f"  页面倒计时变化较大，开始时间改为 {新:%H:%M:%S}。", "! ")
+                开始 = 新
+                self.cfg["开始时间"] = 新
         日志("到点了，开始抢。", "★ ")
 
     def 跑轮询(self, 课程表, 模式, 间隔, 结束):
@@ -1931,6 +2109,7 @@ class 抢课:
             日志(f"—— 第 {轮次} 轮，待抢 {len(未完成)} 门："
                  + "、".join(f"{c['课程号']}/{c['课序号']}" for c in 目标))
 
+            等待开放 = False
             for c in 目标:
                 if 结束 and datetime.now() >= 结束:
                     break
@@ -1956,6 +2135,10 @@ class 抢课:
                     # 「共 0 条」和「课序号对不上」都是配置问题；其它失败不跳过，
                     # 交给下一轮（必要时整页重载）
                     配置问题 = ("共 0 条" in 原因) or ("找不到课序号" in 原因)
+                    if "不在轮次开放" in 原因:
+                        日志(f"  ⏳ [{c['课程号']}/{c['课序号']}] 还没到开放时间，回到等待状态。")
+                        等待开放 = True
+                        break
                     if 配置问题:
                         统计["查不到次数"] = 统计.get("查不到次数", 0) + 1
                         if 统计["查不到次数"] >= 6:
@@ -1966,6 +2149,10 @@ class 抢课:
                             日志(f"  ✘ [{c['课程号']}/{c['课序号']}] 未成功（{耗时:.1f}s）：{原因}")
                     else:
                         日志(f"  ✘ [{c['课程号']}/{c['课序号']}] 未成功（{耗时:.1f}s）：{原因}")
+
+            if 等待开放:
+                self.等开始时间(self.cfg.get("开始时间"))
+                continue
 
                 # 单门耗时过长 = 页面卡住了，整页重载再继续
                 if 耗时 > 12:
