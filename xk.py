@@ -51,7 +51,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 # ------------------------------------------------------------------ 常量
-版本 = "1.6"
+版本 = "1.6.1"
 入口 = "https://xk.scmu.edu.cn/xk/profile/xk/index.html"
 站点 = "https://xk.scmu.edu.cn"
 接口 = 站点 + "/xk/plugins/eaxsxk"
@@ -75,6 +75,8 @@ UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "账号": "",
     "密码": "",
     "验证码重试次数": 5,
+    "登录重试间隔秒": 1.5,
+    "登录失败重载阈值": 10,
     "每分钟提交次数": 10,
     "限速窗口秒": 60,
     "提交模式": 2,
@@ -1159,9 +1161,20 @@ class 抢课:
         except Exception:
             return None, None
 
+    def 点换验证码(self):
+        """点一次验证码区域，触发重新取图（不等待结果）。"""
+        try:
+            self.page.evaluate(
+                "() => { const d = document.querySelector('.login-loginForm-verifyCode');"
+                " if (d) d.click(); }")
+            return True
+        except Exception:
+            return False
+
     def 刷新验证码(self, 旧src):
         """点「换一张」（页面上是 @click="initCaptcha" 的容器）。"""
         if not 旧src:
+            self.点换验证码()
             return False
         try:
             self.page.evaluate(
@@ -1230,6 +1243,11 @@ class 抢课:
             return False, "temp", "登录表单还没出来"
 
         src, 图 = self.读验证码图()
+        if 图 is None:
+            # 图没加载出来：先点一下验证码区域请它重发，再读一次
+            self.点换验证码()
+            self.page.wait_for_timeout(500)
+            src, 图 = self.读验证码图()
         if 图 is None:
             return False, "temp", "读不到验证码图片"
         码 = ocr.classification(图)
@@ -1377,8 +1395,12 @@ class 抢课:
             return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
 
         截止 = time.time() + float(秒 or self.cfg.get("重新登录等待秒", 1800))
-        日志("登录态失效，自动重登（间隔 1.5s）", "! ")
+        间隔 = max(0.05, float(self.cfg.get("登录重试间隔秒") or 1.5))
+        阈值 = max(3, int(self.cfg.get("登录失败重载阈值") or 10))
+        日志(f"登录态失效，自动重登（间隔 {间隔}s，连续失败 {阈值} 次重载）", "! ")
         次 = 0
+        连续失败 = 0
+        重载次数 = 0
         上次消息 = None
         while time.time() < 截止:
             次 += 1
@@ -1415,11 +1437,29 @@ class 抢课:
                 日志(f"登录被拒：{消息}", "! ")
                 return self.等到登录页跳转(self.cfg.get("重新登录等待秒", 1800))
 
+            连续失败 += 1
+            # 连续失败说明登录页已经坏在某个状态（常见是验证码图一直加载不出来），
+            # 继续原地重试只会空转：整页重载，从登录页重新开始。
+            if 连续失败 >= 阈值:
+                重载次数 += 1
+                日志(f"  连续 {连续失败} 次未登录成功（{消息}），重载登录页重新开始"
+                     f"（第 {重载次数} 次）", "! ")
+                try:
+                    self.page.goto(self.cfg.get("入口") or 入口,
+                                   wait_until="domcontentloaded", timeout=30000)
+                    self.page.wait_for_timeout(500)
+                    self.清障(次=1, 静默=True)
+                except Exception as e:
+                    日志(f"  重载失败：{e}", "! ")
+                连续失败 = 0
+                上次消息 = None
+                continue
+
             # 站点长时间关闭时会重试很多次，日志只在变化或每 8 次时打一行，避免刷屏
             if 消息 != 上次消息 or 次 % 8 == 0:
                 日志(f"  重试 {次}（{类型}）{消息}", "» ")
             上次消息 = 消息
-            time.sleep(1.5)
+            time.sleep(间隔)
 
         日志("重登超时，转人工", "! ")
         return self.等到登录页跳转(max(60, float(self.cfg.get("重新登录等待秒", 1800))))
